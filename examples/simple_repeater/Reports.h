@@ -10,10 +10,12 @@
 // Replies (reports.enabled, off by default) and alerts (alerts.enabled, on by default) are switched separately:
 //   'report'        every repeater with reports on replies (random 1-30 s delay), at most once per cooldown
 //   'report <name>' only the repeater with that name (not case-sensitive) replies, after 1-3 s, no cooldown
-//   alerts          battery low (the slot's median reading), RX airtime high, noise floor up, primary missed
-//                   (backup mode: relays sent because no primary relayed them): each after 2 completed
+//   alerts          battery warn / low / crit (the slot's median reading), RX airtime high, noise floor up, primary
+//                   missed (backup mode: relays sent because no primary relayed them): each after 2 completed
 //                   stats slots in a row out of range, at most once per alerts cooldown, from 15 minutes after boot
-//                   (noise floor: 1 hour)
+//                   (noise floor: 1 hour). Battery warn and low also fire only once until the battery is back above
+//                   their limit for 2 slots (crit repeats every cooldown while low), and when several levels are
+//                   reached at once only the worst is sent.
 // Only requests sent in the region, and relayed at most reports.hops.max times, are answered; replies and alerts are
 // relayed at most that many times too. Settings: 'set' / 'get' reports.* and alerts.*, saved in REPORTS_FILE.
 // MyMesh only hooks it up: the channel, creating and sending the packets, and the values only it has.
@@ -39,10 +41,13 @@
 #define REPORTS_NAMED_DELAY_MAX      3000
 #define REPORTS_ALERT_START_MILLIS   (15UL * 60 * 1000)   // no alerts this soon after boot, eg. boot loops
 #define REPORTS_NOISEFLOOR_MIN_SLOTS 12        // noise floor alert: at least 1 hour of stats history first
-#define REPORTS_MAX_ALERTS           4         // alerts checkAlerts() can write at once
+#define REPORTS_MAX_ALERTS           4         // alerts checkAlerts() can write at once (one battery alert at most)
+#define REPORTS_BATTERY_LEVELS       3         // battery alerts, least severe first: warn, low, crit
+#define REPORTS_BATTERY_CRIT         2         // the crit level: no re-arm, it repeats every cooldown while low
 
-// 'cmds reports' (one reply): * = serial console only
-#define REPORTS_HELP  "set|get reports.enabled|channel.key|channel.region|hops.max|cooldown alerts.enabled|battery|noisefloor|airtime|primary.missed|cooldown; reports show*"
+// 'cmds reports' and 'cmds alerts' (one reply each): * = serial console only
+#define REPORTS_HELP  "set|get reports.enabled|channel.key|channel.region|hops.max|cooldown; get reports; reports show*"
+#define ALERTS_HELP   "set|get alerts.enabled|battery.warn|battery.low|battery.crit|noisefloor|airtime|primary.missed|cooldown; get alerts; reports show*"
 
 // the settings, saved in REPORTS_FILE
 struct ReportSettings {
@@ -52,7 +57,7 @@ struct ReportSettings {
   uint8_t  hops_max;              // reports.hops.max: 0-REPORTS_MAX_HOPS
   uint16_t cooldown_mins;         // reports.cooldown: between replies to 'report', 15-1440
   uint8_t  alerts_enabled;        // alerts.enabled: the alerts
-  uint8_t  alert_battery;         // alerts.battery: tenths of a volt, 0 = off
+  uint8_t  alert_battery[REPORTS_BATTERY_LEVELS];   // alerts.battery.warn / low / crit: tenths of a volt, 0 = off
   uint8_t  alert_noisefloor;      // alerts.noisefloor: dB above the history's average, 0 = off
   uint8_t  alert_airtime;         // alerts.airtime: RX airtime %, 0 = off
   uint8_t  alert_primary_missed;  // alerts.primary.missed: relays sent per slot, no primary relayed them, 0 = off
@@ -64,12 +69,17 @@ class Reports {
   FILESYSTEM* _fs;
   mesh::GroupChannel _channel;      // made from _s.key
   uint64_t _next_reply_millis;      // 'report' answered again from this uptime
-  uint64_t _next_battery_alert, _next_airtime_alert, _next_noisefloor_alert;   // uptime each may repeat from
-  uint64_t _next_primary_missed_alert;
+  uint64_t _next_battery_alert[REPORTS_BATTERY_LEVELS];   // uptime each may repeat from
+  uint64_t _next_airtime_alert, _next_noisefloor_alert, _next_primary_missed_alert;
+  bool _battery_fired[REPORTS_BATTERY_LEVELS];   // sent, and the battery hasn't been back above the limit since
 
 public:
-  Reports(): _fs(nullptr), _next_reply_millis(0), _next_battery_alert(0),
-             _next_airtime_alert(0), _next_noisefloor_alert(0), _next_primary_missed_alert(0) {
+  Reports(): _fs(nullptr), _next_reply_millis(0), _next_airtime_alert(0), _next_noisefloor_alert(0),
+             _next_primary_missed_alert(0) {
+    for (int lv = 0; lv < REPORTS_BATTERY_LEVELS; lv++) {
+      _next_battery_alert[lv] = 0;
+      _battery_fired[lv] = false;
+    }
     setDefaults();
   }
 
@@ -87,8 +97,6 @@ public:
     file.close();
   }
 
-  bool isEnabled() const { return _s.enabled; }
-  uint8_t getHopsMax() const { return _s.hops_max; }
   const mesh::GroupChannel& getChannel() const { return _channel; }
 
   // the scope to send with and to require on requests: reports.channel.region's key from the region list, or else
@@ -199,11 +207,29 @@ public:
     const StatsHistorySlot* s0 = stats.getSlot(0);
     const StatsHistorySlot* s1 = stats.getSlot(1);
 
-    // battery: the median reading below the limit in the newest 2 slots (0: no readings, eg. no battery sensing)
-    if (_s.alert_battery > 0 && s0 != nullptr && s1 != nullptr && isBatteryLow(s0->battery_mv)
-        && isBatteryLow(s1->battery_mv) && uptime_millis >= _next_battery_alert) {
-      sprintf(texts[n++], "ALERT battery low %u.%02uV (5m)", s0->battery_mv / 1000, (s0->battery_mv % 1000) / 10);
-      _next_battery_alert = uptime_millis + cooldown;
+    // battery, each level: the median reading below the limit in the newest 2 slots (0: no readings, eg. no battery
+    // sensing) fires it, if it's armed and its cooldown is over; above the limit in both re-arms it. Crit is never
+    // disarmed, so it repeats every cooldown while low. Only the worst level that fires is sent, and the levels below
+    // it that are also low count as sent too.
+    if (s0 != nullptr && s1 != nullptr) {
+      bool low[REPORTS_BATTERY_LEVELS];
+      int worst = -1;
+      for (int lv = 0; lv < REPORTS_BATTERY_LEVELS; lv++) {
+        uint16_t limit_mv = _s.alert_battery[lv] * 100;
+        low[lv] = limit_mv > 0 && isBelow(s0->battery_mv, limit_mv) && isBelow(s1->battery_mv, limit_mv);
+        if (limit_mv > 0 && s0->battery_mv > limit_mv && s1->battery_mv > limit_mv) _battery_fired[lv] = false;
+        if (low[lv] && !_battery_fired[lv] && uptime_millis >= _next_battery_alert[lv]) worst = lv;
+      }
+      if (worst >= 0) {
+        static const char* const names[REPORTS_BATTERY_LEVELS] = { "warn", "low", "crit" };
+        sprintf(texts[n++], "ALERT battery %s %u.%02uV", names[worst], s0->battery_mv / 1000,
+                (s0->battery_mv % 1000) / 10);
+        for (int lv = 0; lv <= worst; lv++) {
+          if (!low[lv]) continue;
+          _battery_fired[lv] = lv != REPORTS_BATTERY_CRIT;
+          _next_battery_alert[lv] = uptime_millis + cooldown;
+        }
+      }
     }
 
     // RX airtime: at or above the limit in the newest 2 slots
@@ -274,7 +300,22 @@ public:
       out.print(line);
       return;
     }
-    printWait(out, "battery alert", _s.alert_battery > 0, _next_battery_alert, uptime_millis);
+    static const char* const what[REPORTS_BATTERY_LEVELS] = { "battery warn alert", "battery low alert",
+                                                              "battery crit alert" };
+    for (int lv = 0; lv < REPORTS_BATTERY_LEVELS; lv++) {
+      if (_s.alert_battery[lv] > 0 && _battery_fired[lv]) {   // sent: waits to be re-armed (and its cooldown)
+        char line[80];
+        int n = sprintf(line, "%s: sent, re-arms above %u.%uV", what[lv], _s.alert_battery[lv] / 10,
+                        _s.alert_battery[lv] % 10);
+        if (_next_battery_alert[lv] > uptime_millis) {
+          n += sprintf(&line[n], ", cooldown %lum left", (unsigned long)minutesLeft(_next_battery_alert[lv], uptime_millis));
+        }
+        strcpy(&line[n], "\n");
+        out.print(line);
+      } else {
+        printWait(out, what[lv], _s.alert_battery[lv] > 0, _next_battery_alert[lv], uptime_millis);
+      }
+    }
     printWait(out, "airtime alert", _s.alert_airtime > 0, _next_airtime_alert, uptime_millis);
     printWait(out, "noisefloor alert", _s.alert_noisefloor > 0, _next_noisefloor_alert, uptime_millis);
     printWait(out, "primary missed alert", _s.alert_primary_missed > 0, _next_primary_missed_alert, uptime_millis);
@@ -305,9 +346,9 @@ public:
         return true;
       }
       if (strcmp(key, "alerts") == 0) {
-        sprintf(reply, "> enabled=%d battery=%d noisefloor=%d airtime=%d primary.missed=%d cooldown=%d",
-                _s.alerts_enabled, _s.alert_battery, _s.alert_noisefloor, _s.alert_airtime, _s.alert_primary_missed,
-                _s.alert_cooldown_mins);
+        sprintf(reply, "> enabled=%d battery.warn=%d low=%d crit=%d noisefloor=%d airtime=%d primary.missed=%d "
+                "cooldown=%d", _s.alerts_enabled, _s.alert_battery[0], _s.alert_battery[1], _s.alert_battery[2],
+                _s.alert_noisefloor, _s.alert_airtime, _s.alert_primary_missed, _s.alert_cooldown_mins);
         return true;
       }
       if (!isOurs(key)) return false;
@@ -338,9 +379,9 @@ private:
     out.print(line);
   }
 
-  // true if a slot's median battery reading 'mv' (0: none) is below alerts.battery
-  bool isBatteryLow(uint16_t mv) const {
-    return mv > 0 && mv < _s.alert_battery * 100;
+  // true if a slot's median battery reading 'mv' (0: none) is below 'limit_mv'
+  static bool isBelow(uint16_t mv, uint16_t limit_mv) {
+    return mv > 0 && mv < limit_mv;
   }
 
   // true if channel text ("<sender>: <msg>", 'len' chars, maybe not null-terminated) is 'report', or
@@ -370,7 +411,8 @@ private:
   // the setting keys, in REPORTS_FILE order
   static const char* const* keys() {
     static const char* const k[] = { "reports.enabled", "reports.channel.key", "reports.channel.region",
-                                     "reports.hops.max", "reports.cooldown", "alerts.enabled", "alerts.battery",
+                                     "reports.hops.max", "reports.cooldown", "alerts.enabled",
+                                     "alerts.battery.warn", "alerts.battery.low", "alerts.battery.crit",
                                      "alerts.noisefloor", "alerts.airtime", "alerts.primary.missed", "alerts.cooldown",
                                      nullptr };
     return k;
@@ -390,7 +432,9 @@ private:
     _s.hops_max = 3;
     _s.cooldown_mins = 60;
     _s.alerts_enabled = 1;
-    _s.alert_battery = 34;
+    _s.alert_battery[0] = 36;   // warn
+    _s.alert_battery[1] = 34;   // low
+    _s.alert_battery[2] = 33;   // crit
     _s.alert_noisefloor = 10;
     _s.alert_airtime = 25;
     _s.alert_primary_missed = 24;
@@ -445,8 +489,11 @@ private:
       return setNumber16(value, 15, 1440, _s.cooldown_mins);
     } else if (isKey(config, key_len, "alerts.enabled")) {
       return setNumber(value, 0, 1, _s.alerts_enabled);
-    } else if (isKey(config, key_len, "alerts.battery")) {
-      return setNumberOrOff(value, 10, 50, _s.alert_battery);
+    } else if (batteryLevelOf(config, key_len) >= 0) {   // a new limit re-arms that level
+      int lv = batteryLevelOf(config, key_len);
+      const char* err = setNumberOrOff(value, 10, 50, _s.alert_battery[lv]);
+      if (err == nullptr) _battery_fired[lv] = false;
+      return err;
     } else if (isKey(config, key_len, "alerts.noisefloor")) {
       return setNumberOrOff(value, 3, 40, _s.alert_noisefloor);
     } else if (isKey(config, key_len, "alerts.airtime")) {
@@ -470,7 +517,8 @@ private:
     if (strcmp(key, "reports.hops.max") == 0) return sprintf(dest, "%d", _s.hops_max);
     if (strcmp(key, "reports.cooldown") == 0) return sprintf(dest, "%d", _s.cooldown_mins);
     if (strcmp(key, "alerts.enabled") == 0) return sprintf(dest, "%d", _s.alerts_enabled);
-    if (strcmp(key, "alerts.battery") == 0) return sprintf(dest, "%d", _s.alert_battery);
+    int lv = batteryLevelOf(key, strlen(key));
+    if (lv >= 0) return sprintf(dest, "%d", _s.alert_battery[lv]);
     if (strcmp(key, "alerts.noisefloor") == 0) return sprintf(dest, "%d", _s.alert_noisefloor);
     if (strcmp(key, "alerts.airtime") == 0) return sprintf(dest, "%d", _s.alert_airtime);
     if (strcmp(key, "alerts.primary.missed") == 0) return sprintf(dest, "%d", _s.alert_primary_missed);
@@ -496,6 +544,14 @@ private:
 
   static bool isKey(const char* s, int len, const char* key) {
     return (int)strlen(key) == len && memcmp(s, key, len) == 0;
+  }
+
+  // the battery level (0 warn, 1 low, 2 crit) of setting key 's' ('len' chars), or -1
+  static int batteryLevelOf(const char* s, int len) {
+    if (isKey(s, len, "alerts.battery.warn")) return 0;
+    if (isKey(s, len, "alerts.battery.low")) return 1;
+    if (isKey(s, len, "alerts.battery.crit")) return 2;
+    return -1;
   }
 
   static bool isHex(const char* s) {

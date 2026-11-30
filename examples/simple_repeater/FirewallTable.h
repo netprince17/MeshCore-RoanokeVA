@@ -24,6 +24,14 @@
   #define FIREWALL_LOG_ENABLED  0
 #endif
 
+// CPU time per rule ('fw cpu'), on every platform (build with -D FIREWALL_CPU_ENABLED=0 to leave it out, 512 bytes)
+#ifndef FIREWALL_CPU_ENABLED
+  #define FIREWALL_CPU_ENABLED  1
+#endif
+#if FIREWALL_CPU_ENABLED
+  #include "FirewallCpu.h"
+#endif
+
 // Firewall rules: decide which received flood packets are forwarded (MyMesh::allowPacketForward()).
 // Loaded at boot from FIREWALL_FILE, or FIREWALL_DEFAULT_RULES if nothing is saved.
 
@@ -66,11 +74,19 @@
 // rule field keys, in format() order, each followed by a space
 #define FIREWALL_FIELD_KEYS    "nm pt hp rb rt ch rg lb lr ls tl ac "
 // 'cmds fw' (one reply): x[p] = x<p> a page, plain x serial console only; * = serial console only
-#if FIREWALL_LOG_ENABLED
-  #define FIREWALL_HELP  "fw [<n> [-] [k:v|k]]|show[p]|counts*|senders[p]|log[p] [n|-]|log csv*|log clear|insert <n>|collapse <n>|clear|setdefault|save|reload|unsave; set fw.enabled 0|1"
+#if FIREWALL_LOG_ENABLED && FIREWALL_CPU_ENABLED
+  #define FIREWALL_HELP_LOG_CPU  "|log[p] [n|-]|log csv*|cpu[p]|log|cpu clear"
+#elif FIREWALL_LOG_ENABLED
+  #define FIREWALL_HELP_LOG_CPU  "|log[p] [n|-]|log csv*|log clear"
+#elif FIREWALL_CPU_ENABLED
+  #define FIREWALL_HELP_LOG_CPU  "|cpu[p]|cpu clear"
 #else
-  #define FIREWALL_HELP  "fw [<n> [-] [k:v|k]]|show[p]|counts*|senders[p]|insert <n>|collapse <n>|clear|setdefault|save|reload|unsave; set fw.enabled 0|1"
+  #define FIREWALL_HELP_LOG_CPU  ""
 #endif
+#define FIREWALL_HELP  "fw [<n> [-] [k:v|k]]|show[p]|counts*|senders[p]" FIREWALL_HELP_LOG_CPU \
+                       "|insert|collapse <n>|clear|setdefault|save|reload|unsave"
+// 'cmds senders' (one reply): the sender tracking table's commands
+#define FIREWALL_SENDERS_HELP  "fw senders[p]|senders clear|senders autofill [<n>]; clear: forget every sender, "                                "autofill: fill free records with made-up active senders, for testing"
 
 // Default rules (loadDefaults(), when none are saved, or 'fw setdefault'): set() configs, into slots 0, 1, 2...
 // "" leaves its slot empty; nullptr ends the list.
@@ -87,12 +103,12 @@ static const char* const FIREWALL_DEFAULT_RULES[] = {
   "nm:advlm3   pt:adv     hp:9-63     tl:sendtrk       lb:1  lr:3d  ac:drop",
 
   // track and restrict flooded anonymous requests
-  "nm:anrqlm1  pt:anonreq hp:0-4      tl:sendtrk       lb:15 lr:30m ac:drop",
-  "nm:anrqlm2  pt:anonreq hp:5-8      tl:sendtrk       lb:15 lr:60m ac:drop",
+  "nm:anrqlm1  pt:anonreq hp:0-4      tl:sendtrk       lb:30 lr:30m ac:drop",
+  "nm:anrqlm2  pt:anonreq hp:5-8      tl:sendtrk       lb:30 lr:60m ac:drop",
 
   // track and restrict flooded requests
-  "nm:reqlm1   pt:req     hp:0-4      tl:sendtrk       lb:15 lr:30m ac:drop",
-  "nm:reqlm2   pt:req     hp:5-8      tl:sendtrk       lb:15 lr:60m ac:drop",
+  "nm:reqlm1   pt:req     hp:0-4      tl:sendtrk       lb:30 lr:30m ac:drop",
+  "nm:reqlm2   pt:req     hp:5-8      tl:sendtrk       lb:30 lr:60m ac:drop",
 
   // track and restrict flooded responses (later maybe, these are sent from room/repeaters)
   //"nm:rsplm1   pt:resp    hp:0-4      tl:sendtrk       lb:15 lr:30m ac:drop",
@@ -150,7 +166,7 @@ struct FirewallRule {
   uint32_t match_count;            // times this rule has taken action (runtime counter, not a setting)
 };
 static_assert(sizeof(FirewallRule) == 32, "firewall rule must stay 32 bytes");
-static_assert(FIREWALL_MAX_RULES <= 256, "sender tracking keeps rule slots in 8 bits");
+static_assert(FIREWALL_MAX_RULES <= SENDER_TRACKING_MAX_RULES, "sender tracking keeps rule slots in 5 bits");
 #if FIREWALL_LOG_ENABLED
 static_assert(FIREWALL_MAX_RULES < FIREWALL_LOG_OLD_RULE, "the firewall log keeps rule slots in 8 bits");
 static_assert(FIREWALL_LOG_TABLE_ROUTEPOL == FIREWALL_LOOKUP_ROUTE_POLICY && FIREWALL_LOG_TABLE_HOPPOL == FIREWALL_LOOKUP_HOP_POLICY
@@ -169,6 +185,9 @@ class FirewallTable : private TableCli {
 #if FIREWALL_LOG_ENABLED
   FirewallLog _log;                          // recently dropped packets ('fw log')
 #endif
+#if FIREWALL_CPU_ENABLED
+  FirewallCpu<FIREWALL_MAX_RULES> _cpu;      // CPU time per rule ('fw cpu')
+#endif
   FILESYSTEM* _fs;                          // where the rules are saved, set by begin()
   RegionMap* _regions;                       // the region list, for rg names (rules keep region ids), set by begin()
   bool _unknown_region;                      // set by parseRegion(): the last rg name isn't in the region list
@@ -181,10 +200,12 @@ public:
   }   // _rules() zero-fills: every slot starts empty
 
   // At boot: loads the saved rules, route policy and hop policy, or the defaults of any not saved (or that fail
-  // to load, printed in debug builds). 'regions' must already be loaded, for rules with rg names.
-  void begin(FILESYSTEM* fs, RegionMap* regions) {
+  // to load, printed in debug builds). 'regions' must already be loaded, for rules with rg names. 'seed': random,
+  // for the sender tracking table's bucket hash.
+  void begin(FILESYSTEM* fs, RegionMap* regions, uint32_t seed) {
     _fs = fs;
     _regions = regions;
+    _senders.setSeed(seed);
     _route_policy.begin(fs);
     _hop_policy.begin(fs);
     if (fs->exists(FIREWALL_FILE)) {
@@ -294,6 +315,10 @@ public:
       // empty slot: no rule here
       if (r->param_set == 0) continue;
 
+#if FIREWALL_CPU_ENABLED
+      FirewallCpu<FIREWALL_MAX_RULES>::Timer timer(_cpu, i);   // counts this rule's time on continue / return
+#endif
+
       // packet matches, does this rule apply to the packet?
       // packet type set: the rule only applies to packets of that type
       if ((r->param_set & FIREWALL_HAS_PACKET_TYPE) && r->packet_type != packet_type) continue;
@@ -331,7 +356,10 @@ public:
       uint32_t log_key = 0;
       if (r->param_set & FIREWALL_HAS_TABLE_LOOKUP) {
         if (r->table_lookup == FIREWALL_LOOKUP_ROUTE_POLICY) {         // the path matches one of its routes
-          route_slot = _route_policy.findMatch(packet->path, packet->getPathHashSize(), packet->getPathHashCount());
+          // the path after any dummy hashes at its start (realHopCount()), so ps:start is the first real repeater
+          uint8_t size = packet->getPathHashSize();
+          uint8_t dummies = packet->getPathHashCount() - hop_count;
+          route_slot = _route_policy.findMatch(&packet->path[dummies * size], size, hop_count);
           if (route_slot < 0) continue;
           log_key = route_slot;
         } else if (r->table_lookup == FIREWALL_LOOKUP_HOP_POLICY) {    // over a hop limit that applies to it
@@ -375,7 +403,7 @@ public:
   // Sets rule 'number' from 'config', "key:value" fields (key:- unsets). reset: start from an empty slot (and
   // match_count 0), otherwise only the fields named change. An empty config with reset empties the slot.
   // A rule needs a match/check field, and a new rule needs ac. lb / lr go with tl:sendtrk, chantrk or pkttrk
-  // (both needed, and ls for pkttrk; lb x lr at most 32767 minutes for sendtrk). All or nothing. Returns nullptr,
+  // (both needed, and ls for pkttrk; lb x lr at most 32640 minutes for sendtrk). All or nothing. Returns nullptr,
   // or an error message. Keys and values:
   //   nm:<name, 8>  pt:<type name|0-15>  hp:<N|A-B|<N|>N>  rb:<1-3>  rt:<tflood|flood|direct|tdirect|0-3>
   //   ch:<hex>  rg:<region name|*>  lb:<0-255>  lr:<N minutes | Ns | Nm | Nh | Nd>
@@ -550,6 +578,9 @@ public:
 #if FIREWALL_LOG_ENABLED
       _log.forgetRule(number);           // its log entries are kept, as from an old rule
 #endif
+#if FIREWALL_CPU_ENABLED
+      _cpu.forgetRule(number);
+#endif
       return nullptr;
     }
     if (from_empty && !has_action) return "ac needed, drop or fwd";
@@ -581,6 +612,9 @@ public:
 #if FIREWALL_LOG_ENABLED
       _log.forgetRule(number);   // the old rule's log entries aren't the new rule's drops
 #endif
+#if FIREWALL_CPU_ENABLED
+      _cpu.forgetRule(number);   // as match_count
+#endif
     }
     _rules[number] = r;
     return nullptr;
@@ -596,12 +630,15 @@ public:
     }
   }
 
-  // empties every slot (and forgets every sender clock, and empties the firewall log)
+  // empties every slot (and forgets every sender clock, empties the firewall log and the CPU counts)
   void clear() {
     for (int i = 0; i < FIREWALL_MAX_RULES; i++) _rules[i] = FirewallRule();
     _senders.clear();
 #if FIREWALL_LOG_ENABLED
     _log.clear();
+#endif
+#if FIREWALL_CPU_ENABLED
+    _cpu.clear();
 #endif
   }
 
@@ -775,7 +812,7 @@ public:
   }
 
   // The sender tracking table, every sendtrk rule, for the serial console ('fw senders'): too long for one reply.
-  //   senders: <tracked> tracked, <in use>/<size> records, <n> replaced since boot
+  //   senders: <tracked> tracked, <in use>/<size> records, <n> replaced since clear
   //   one line per sendtrk rule: slot, name, tracked, maxed (its next packet would be dropped), dropped (the
   //   rule's match count), window (lb x lr)
   //   left over from old rules: <n>   (clocks of slots that no longer hold a sendtrk rule)
@@ -787,7 +824,7 @@ public:
     countSenders(uptime_millis, tracked, maxed, total, left_over);
 
     char line[100];
-    sprintf(line, "senders: %d tracked, %d/%d records, %lu replaced since boot\n", total, _senders.getCount(),
+    sprintf(line, "senders: %d tracked, %d/%d records, %lu replaced since clear\n", total, _senders.getCount(),
             SENDER_TRACKING_SIZE, (unsigned long)_senders.getReplaced());
     out.print(line);
     sprintf(line, "%-11s %8s %9s %9s  %s\n", "# rule", "tracked", "maxed", "dropped", "window");
@@ -810,6 +847,45 @@ public:
     sprintf(line, "left over from old rules: %d\n", left_over);
     out.print(line);
   }
+
+#if FIREWALL_CPU_ENABLED
+  // 'fw cpu' / 'fw cpu clear' for the serial console. 'command' is the text after "fw". 'fw cpu' prints the clock
+  // ticks per microsecond, then one line per rule: slot, name, count (packets it checked), avg_us and max_us (per packet), total_ms.
+  // 'fw cpu clear' resets the counts. Returns false (nothing printed) if 'command' isn't one of these.
+  bool printCpu(Print& out, const char* command) {
+    while (*command == ' ') command++;
+    if (strcmp(command, "cpu clear") == 0) {
+      _cpu.clear();
+      out.print("OK - cpu counts cleared\n");
+      return true;
+    }
+    if (strcmp(command, "cpu") != 0) return false;
+
+    typedef FirewallCpu<FIREWALL_MAX_RULES> Cpu;
+    char line[80];
+    sprintf(line, "cpu: %lu ticks per us\n", (unsigned long)Cpu::ticksPerMicro());   // 1: timed with micros()
+    out.print(line);
+    sprintf(line, "%-11s %9s %9s %9s %10s\n", "# rule", "count", "avg_us", "max_us", "total_ms");
+    out.print(line);
+    int rules = 0;
+    for (int i = 0; i < FIREWALL_MAX_RULES; i++) {
+      const FirewallRule* r = getRule(i);
+      if (r == nullptr) continue;
+      const char* name = r->name;
+      if (name[0] == 0) name = "?";
+      const FirewallRuleCpu& c = _cpu.get(i);
+      char avg[16], max[16], total[16];
+      Cpu::formatTime(c.count > 0 ? c.ticks / c.count : 0, 1, avg);
+      Cpu::formatTime(c.max_ticks, 1, max);
+      Cpu::formatTime(c.ticks, 1000, total);
+      sprintf(line, "%2d %-8s %9lu %9s %9s %10s\n", i, name, (unsigned long)c.count, avg, max, total);
+      out.print(line);
+      rules++;
+    }
+    if (rules == 0) out.print("no rules\n");
+    return true;
+  }
+#endif
 
 #if FIREWALL_LOG_ENABLED
   // 'fw log' / 'fw log <n>' / 'fw log -' for the serial console: too long for one reply. 'command' is the text
@@ -887,7 +963,8 @@ public:
   // 'enabled': the fw.enabled setting, shown by the slot list and show pages.
   //   fw                     slots in use, eg. "0,1,2" (then " (firewall off)" if it's off)
   //   fw show                every rule, serial console only: handled by MyMesh (printAll())
-  //   fw show<p>             page p of FIREWALL_PAGE_SLOTS slots: "firewall on" / "firewall off", then
+  //   fw counts              every rule's match count, serial console only: handled by MyMesh (printCounts())
+  //   fw show<p>            page p of FIREWALL_PAGE_SLOTS slots: "firewall on" / "firewall off", then
   //                          "slot name match_count" lines
   //   fw <n>                 rule n, eg. "nm:advlm1 pt:adv ac:fwd", "-" if empty (the same as 'fw <n> show')
   //   fw <n> <words>         key:value sets a field, key shows it, show the whole rule, - clears the slot
@@ -897,6 +974,8 @@ public:
   //   fw clear | setdefault | save | reload   (setdefault isn't saved until 'fw save')
   //   fw unsave              removes the saved rules (the current ones stay): the defaults load at boot
   //   fw senders             the whole sender tracking table, serial console only: handled by MyMesh (printSenders())
+  //   fw senders clear       forgets every sender clock, and starts the replaced count over
+  //   fw senders autofill [n] fills free records (or n of them) with made-up active senders, for testing
   //   fw senders<p>          page p of the sender tracking table (tl:sendtrk): senders still tracked (limits in
   //                          effect), then "slot name tracked/maxed (dropped)" per sendtrk rule, maxed: senders whose
   //                          next packet would be dropped, dropped: the rule's match count. 'uptime_millis': now.
@@ -907,6 +986,10 @@ public:
   //                          filtered), the key without its label (see formatLogPage())
   //   fw log csv [<n>|-]     the firewall log as CSV, serial console only: handled by MyMesh (printLogCsv())
   //   fw log clear           empties the log (the counts since boot stay)
+  //   fw cpu                 CPU time per rule, serial console only: handled by MyMesh (printCpu())
+  //   fw cpu<p>              page p of FIREWALL_PAGE_SLOTS slots (as fw show<p>): "# count avg_us total_ms", then
+  //                          "<slot> <count> <avg_us> <total_ms>" lines (see formatCpuPage())
+  //   fw cpu clear           resets the CPU counts
   void handleCommand(const char* command, char* reply, bool enabled, uint64_t uptime_millis) {
     while (*command == ' ') command++;
 
@@ -974,12 +1057,42 @@ public:
         strcpy(reply, "Err - fw senders: serial console only, use fw senders<p>");
         return;
       }
+      if (strcmp(p, " clear") == 0) {
+        _senders.clear();
+        strcpy(reply, "OK - senders cleared");
+        return;
+      }
+      if (memcmp(p, " autofill", 9) == 0 && (p[9] == 0 || p[9] == ' ')) {
+        autofillSenders(&p[9], uptime_millis, reply);
+        return;
+      }
       int page = parseSlotNumber(p);
       if (page < 1 || *p != 0) {
         strcpy(reply, "Err - use: fw senders<p>");
         return;
       }
       formatSenders(page, uptime_millis, reply);
+
+    } else if (memcmp(command, "cpu", 3) == 0) {   // CPU time per rule
+#if FIREWALL_CPU_ENABLED
+      const char* p = &command[3];
+      if (*p == 0) {   // the whole table: serial console only, printed by MyMesh
+        strcpy(reply, "Err - fw cpu: serial console only, use fw cpu<p>");
+      } else if (strcmp(p, " clear") == 0) {
+        _cpu.clear();
+        strcpy(reply, "OK - cpu counts cleared");
+      } else {
+        int page = parseSlotNumber(p);
+        if (page < 1 || (page - 1) * FIREWALL_PAGE_SLOTS >= FIREWALL_MAX_RULES || *p != 0) {
+          sprintf(reply, "Err - use: fw cpu<1-%d> or fw cpu clear",
+                  (FIREWALL_MAX_RULES + FIREWALL_PAGE_SLOTS - 1) / FIREWALL_PAGE_SLOTS);
+        } else {
+          formatCpuPage(page, reply);
+        }
+      }
+#else
+      strcpy(reply, "Err - no fw cpu in this build");
+#endif
 
     } else if (memcmp(command, "log", 3) == 0) {   // the firewall log: recently dropped packets
 #if FIREWALL_LOG_ENABLED
@@ -1160,6 +1273,55 @@ private:
     return (uint32_t)r->limit_burst * ((r->limit_recovery + 59) / 60);
   }
 
+  // 'fw senders autofill [<n>]', 'args' the text after "autofill": fills the free records (or 'n' of them) with
+  // made-up senders, spread evenly over the sendtrk rules, each with ids of the kind its packet type tracks (see
+  // SenderTracking::autofill()). Rules that can't track a sender (lb 0, a window too long, a pt the table doesn't
+  // handle) are left out.
+  void autofillSenders(const char* args, uint64_t uptime_millis, char* reply) {
+    while (*args == ' ') args++;
+    long n = SENDER_TRACKING_SIZE;
+    if (*args != 0) {
+      char* end;
+      n = strtol(args, &end, 10);
+      if (*args < '0' || *args > '9' || *end != 0 || n < 1 || n > SENDER_TRACKING_SIZE) {
+        sprintf(reply, "Err - use: fw senders autofill [<1-%d>]", SENDER_TRACKING_SIZE);
+        return;
+      }
+    }
+    uint8_t slots[FIREWALL_MAX_RULES], kinds[FIREWALL_MAX_RULES];
+    uint16_t windows[FIREWALL_MAX_RULES];
+    int count = 0;
+    for (int i = 0; i < FIREWALL_MAX_RULES; i++) {
+      const FirewallRule* r = getRule(i);
+      if (r == nullptr || !isSenderTracking(r)) continue;
+      uint32_t window = senderWindowMinutes(r);
+      if (window == 0 || window > SENDER_TRACKING_MAX_WINDOW) continue;   // never tracks a sender
+      uint8_t kind = SENDER_FILL_MIX;
+      if (r->param_set & FIREWALL_HAS_PACKET_TYPE) {
+        uint8_t t = r->packet_type;
+        if (t == PAYLOAD_TYPE_ADVERT || t == PAYLOAD_TYPE_ANON_REQ) {
+          kind = SENDER_FILL_KEY;
+        } else if (t == PAYLOAD_TYPE_REQ || t == PAYLOAD_TYPE_RESPONSE || t == PAYLOAD_TYPE_TXT_MSG
+                   || t == PAYLOAD_TYPE_PATH) {
+          kind = SENDER_FILL_HASH;
+        } else {
+          continue;   // a packet type the table doesn't track
+        }
+      }
+      slots[count] = (uint8_t)i;
+      kinds[count] = kind;
+      windows[count] = (uint16_t)window;
+      count++;
+    }
+    if (count == 0) {
+      strcpy(reply, "Err - no sendtrk rules");
+      return;
+    }
+    int added = _senders.autofill((int)n, count, slots, kinds, windows, uptime_millis,
+                                  (uint32_t)micros() ^ (uint32_t)uptime_millis);
+    sprintf(reply, "OK - %d added, %d/%d records", added, _senders.getCount(), SENDER_TRACKING_SIZE);
+  }
+
   // Counts the sender clocks still in effect (ahead of now, after moving clocks long behind up to now): 'total',
   // per rule slot 'tracked' and 'maxed' (its next packet would be over the rule's limit), and 'left_over' (clocks
   // of slots that no longer hold a sendtrk rule).
@@ -1169,9 +1331,9 @@ private:
     total = 0;
     left_over = 0;
     for (int i = 0; i < FIREWALL_MAX_RULES; i++) tracked[i] = maxed[i] = 0;
-    for (int i = 0; i < _senders.getCount(); i++) {
+    for (int i = 0; i < SENDER_TRACKING_SIZE; i++) {
       int rule, ahead;
-      _senders.getRecord(i, uptime_millis, rule, ahead);
+      if (!_senders.getRecord(i, uptime_millis, rule, ahead)) continue;   // not in use
       if (ahead == 0 || rule >= FIREWALL_MAX_RULES) continue;   // fully recovered: no limit in effect
       total++;
       const FirewallRule* r = getRule(rule);
@@ -1243,6 +1405,56 @@ private:
     if (more > 0) n += sprintf(&reply[n], "\n+%d more", more);
     if (later) strcpy(&reply[n], "\n...");
   }
+
+#if FIREWALL_CPU_ENABLED
+  // 'fw cpu<p>': "# cnt avg_us tot_ms", then one line per rule in page 'page's FIREWALL_PAGE_SLOTS slots (as
+  // fw show<p>, whose page has the names): "<slot> <count> <avg_us> <total_ms>", count: packets the rule checked,
+  // avg_us with one decimal, total_ms with one decimal below 10 ms, else whole. The page's slot range if it has no rules ("no rules 6-11"), "+N more"
+  // if they don't all fit (a full page fits counts of up to 6 digits), then "..." on its own line if a later page has
+  // rules.
+  void formatCpuPage(int page, char* reply) const {
+    typedef FirewallCpu<FIREWALL_MAX_RULES> Cpu;
+    const int max_lines = 159 - 13;   // a reply holds 159 (160 with the NUL): room left for "\n+N more" and "\n..."
+    int first = (page - 1) * FIREWALL_PAGE_SLOTS;
+    int n = sprintf(reply, "# cnt avg_us tot_ms");
+    int more = 0;
+    int shown = 0;
+    for (int i = first; i < first + FIREWALL_PAGE_SLOTS && i < FIREWALL_MAX_RULES; i++) {
+      if (getRule(i) == nullptr) continue;
+      const FirewallRuleCpu& c = _cpu.get(i);
+      char avg[16], total[16], item[48];
+      Cpu::formatTime(c.count > 0 ? c.ticks / c.count : 0, 1, avg);
+      unsigned long total_ms = Cpu::wholeMillis(c.ticks);
+      if (total_ms < 10) {   // tenths while small, so a new or cheap rule doesn't just show 0
+        Cpu::formatTime(c.ticks, 1000, total);
+      } else {
+        sprintf(total, "%lu", total_ms);
+      }
+      int len = sprintf(item, "%d %lu %s %s", i, (unsigned long)c.count, avg, total);
+      if (n + 1 + len > max_lines) {
+        more++;
+        continue;
+      }
+      reply[n++] = '\n';
+      strcpy(&reply[n], item);
+      n += len;
+      shown++;
+    }
+    if (shown == 0 && more == 0) {
+      int last = first + FIREWALL_PAGE_SLOTS - 1;
+      if (last >= FIREWALL_MAX_RULES) last = FIREWALL_MAX_RULES - 1;
+      n = sprintf(reply, "no rules %d-%d", first, last);
+    } else if (more > 0) {
+      n += sprintf(&reply[n], "\n+%d more", more);
+    }
+    for (int i = first + FIREWALL_PAGE_SLOTS; i < FIREWALL_MAX_RULES; i++) {   // a later page has rules
+      if (getRule(i) != nullptr) {
+        strcpy(&reply[n], "\n...");
+        break;
+      }
+    }
+  }
+#endif
 
 #if FIREWALL_LOG_ENABLED
   // The filter at 'p' (the rest of the command): "" all drops, "<n>" rule n's, "-" drops with no rule matched.
@@ -1443,6 +1655,10 @@ private:
     _log.forgetRule(free_slot);                      // as the sender clocks
     _log.moveRules(number, free_slot - 1, 1);
 #endif
+#if FIREWALL_CPU_ENABLED
+    _cpu.moveRules(number, free_slot - 1, 1);       // over the empty free_slot
+    _cpu.forgetRule(number);                         // the slot opened
+#endif
     sprintf(reply, "OK - slot %d opened", number);
   }
 
@@ -1467,6 +1683,10 @@ private:
 #if FIREWALL_LOG_ENABLED
     _log.forgetRule(number);                                    // as the sender clocks
     _log.moveRules(number + 1, FIREWALL_MAX_RULES - 1, -1);
+#endif
+#if FIREWALL_CPU_ENABLED
+    _cpu.moveRules(number + 1, FIREWALL_MAX_RULES - 1, -1);      // over the empty slot 'number'
+    _cpu.forgetRule(FIREWALL_MAX_RULES - 1);                    // the last slot, now empty
 #endif
     sprintf(reply, "OK - slot %d removed", number);
   }

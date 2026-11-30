@@ -39,10 +39,14 @@ While alerts are on (`alerts.enabled`), the repeater posts an alert when a readi
 
 | Alert | Out of range when | Message |
 |---|---|---|
-| battery | the slot's median battery reading (one every 30 s while the radio is listening) below `alerts.battery` / 10 V | `ALERT battery low 3.38V (5m)` |
+| battery warn | the slot's median battery reading (one every 30 s while the radio is listening) below `alerts.battery.warn` / 10 V | `ALERT battery warn 3.58V` |
+| battery low | as warn, below `alerts.battery.low` / 10 V | `ALERT battery low 3.38V` |
+| battery crit | as warn, below `alerts.battery.crit` / 10 V | `ALERT battery crit 3.28V` |
 | airtime | RX airtime at or above `alerts.airtime` % | `ALERT rx airtime high 31% (5m)` |
 | noise floor | at least `alerts.noisefloor` dB above the average of the earlier history (from 1 hour of history) | `ALERT noise floor up 12dB: -100dBm (24h avg -112dBm)` |
 | primary missed | at least `alerts.primary.missed` relays sent because no primary relayed them, while [repeater backup mode](backup_repeater.md) is on | `ALERT primary missed 41 relays (5m), skipped 3` |
+
+Battery warn and low also re-arm. Once one has been sent, it isn't sent again until the battery has been back above its limit for 2 slots in a row (and its cooldown is over), so one discharge sends each at most once. Battery crit doesn't wait to re-arm: while the battery stays below its limit it repeats every `alerts.cooldown`, with the current voltage, until the battery is charged or the repeater shuts down. Each level has its own cooldown, so a battery getting worse isn't held back by the alert before it. When several levels are reached at once, only the worst is sent, and the levels below it count as sent. Set the limits in order, crit below low below warn. Changing a limit re-arms that level.
 
 ## How replies and alerts are sent
 
@@ -54,7 +58,7 @@ To cap how far they're relayed, the path is pre-filled with dummy `000000` 3-byt
 
 `set <setting> <value>` and `get <setting>`, saved straight away. `get reports` and `get alerts` list them all.
 
-`reports show` (serial console only) lists every setting as a `set` command, to paste back, then `state:` and one line per reply / alert: `off`, `ready`, or `cooldown, <n>m left` (one was sent and it won't repeat until then). In the first 15 minutes after boot it says `alerts: start in <n>m` instead.
+`reports show` (serial console only) lists every setting as a `set` command, to paste back, then `state:` and one line per reply / alert: `off`, `ready`, or `cooldown, <n>m left` (one was sent and it won't repeat until then). A battery alert that was sent shows `sent, re-arms above <limit>V`, and its cooldown if one is left. In the first 15 minutes after boot it says `alerts: start in <n>m` instead.
 
 | Setting | Default | Values |
 |---|---|---|
@@ -64,7 +68,9 @@ To cap how far they're relayed, the path is pre-filled with dummy `000000` 3-byt
 | `reports.hops.max` | `3` | 0-8: requests relayed at most this many times are answered, replies and alerts are relayed at most this many times |
 | `reports.cooldown` | `60` | 15-1440 minutes between replies to `report` |
 | `alerts.enabled` | `1` | `0` / `1`: the alerts |
-| `alerts.battery` | `34` | tenths of a volt (34 = 3.4 V), 10-50, `0` = off |
+| `alerts.battery.warn` | `36` | tenths of a volt (36 = 3.6 V), 10-50, `0` = off |
+| `alerts.battery.low` | `34` | tenths of a volt (34 = 3.4 V), 10-50, `0` = off |
+| `alerts.battery.crit` | `33` | tenths of a volt (33 = 3.3 V), 10-50, `0` = off |
 | `alerts.noisefloor` | `10` | dB, 3-40, `0` = off |
 | `alerts.airtime` | `25` | RX airtime %, 1-100, `0` = off |
 | `alerts.primary.missed` | `24` | relays per 5 minutes, 1-255, `0` = off |

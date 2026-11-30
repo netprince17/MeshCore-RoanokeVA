@@ -30,10 +30,10 @@ The default rules keep messages flowing while limiting overhead packets, with th
 - **2** `advlm1`: limit nearby adverts, 15 adverts in a burst, then recover 1 per 30 minutes.
 - **3** `advlm2`: limit mid-range adverts, 15 adverts in a burst, then recover 1 per hour.
 - **4** `advlm3`: limit distant adverts, 1 advert in a burst, then recover 1 per 3 days.
-- **5** `anrqlm1`: limit nearby anonymous requests, 15 requests in a burst, then recover 1 per 30 minutes.
-- **6** `anrqlm2`: limit mid-range anonymous requests, 15 requests in a burst, then recover 1 per hour.
-- **7** `reqlm1`: limit nearby requests, 15 requests in a burst, then recover 1 per 30 minutes.
-- **8** `reqlm2`: limit mid-range requests, 15 requests in a burst, then recover 1 per hour.
+- **5** `anrqlm1`: limit nearby anonymous requests, 30 requests in a burst, then recover 1 per 30 minutes.
+- **6** `anrqlm2`: limit mid-range anonymous requests, 30 requests in a burst, then recover 1 per hour.
+- **7** `reqlm1`: limit nearby requests, 30 requests in a burst, then recover 1 per 30 minutes.
+- **8** `reqlm2`: limit mid-range requests, 30 requests in a burst, then recover 1 per hour.
 - **9** `wrdrvlm`: allow #wardriving channel messages within 3 hops.
 - **10** `chanlm1`: count nearby and mid-range channel messages, 8 messages in a burst, then recover 1 per 15 seconds.
 - **11** `chanlm2`: limit distant channel messages, 6 messages in a burst, then recover 1 per 15 seconds.
@@ -60,10 +60,10 @@ fw 1  nm:hoppol                      tl:hoppol                     ac:drop
 fw 2  nm:advlm1   pt:adv     hp:0-4  tl:sendtrk       lb:15 lr:30m ac:drop
 fw 3  nm:advlm2   pt:adv     hp:5-8  tl:sendtrk       lb:15 lr:1h  ac:drop
 fw 4  nm:advlm3   pt:adv     hp:9-63 tl:sendtrk       lb:1  lr:3d  ac:drop
-fw 5  nm:anrqlm1  pt:anonreq hp:0-4  tl:sendtrk       lb:15 lr:30m ac:drop
-fw 6  nm:anrqlm2  pt:anonreq hp:5-8  tl:sendtrk       lb:15 lr:1h  ac:drop
-fw 7  nm:reqlm1   pt:req     hp:0-4  tl:sendtrk       lb:15 lr:30m ac:drop
-fw 8  nm:reqlm2   pt:req     hp:5-8  tl:sendtrk       lb:15 lr:1h  ac:drop
+fw 5  nm:anrqlm1  pt:anonreq hp:0-4  tl:sendtrk       lb:30 lr:30m ac:drop
+fw 6  nm:anrqlm2  pt:anonreq hp:5-8  tl:sendtrk       lb:30 lr:1h  ac:drop
+fw 7  nm:reqlm1   pt:req     hp:0-4  tl:sendtrk       lb:30 lr:30m ac:drop
+fw 8  nm:reqlm2   pt:req     hp:5-8  tl:sendtrk       lb:30 lr:1h  ac:drop
 fw 9  nm:wrdrvlm  pt:grptxt  hp:3-63 ch:81                         ac:drop
 fw 10 nm:chanlm1             hp:0-8  tl:chantrk       lb:8  lr:15s ac:fwd
 fw 11 nm:chanlm2             hp:9-63 tl:chantrk       lb:6  lr:15s ac:drop
@@ -108,7 +108,7 @@ routepol 1  nm:town     rh:b7     ps:start
 |---|---|---|
 | `nm` | name | for reference, up to 8 characters |
 | `rh` | route hashes | the hashes that make up the route: 1-4, comma separated, each 2, 4 or 6 hex digits (all the same length), eg. `rh:9e,4c`. A hash matches a path hash it is the start of (`9e` matches `9e` and `9e12`) |
-| `ps` | position | where the route must be in the path: `start`, `end`, or `any` (the default) |
+| `ps` | position | where the route must be in the path: `start`, `end`, or `any` (the default). Dummy `000000` hashes at the start of a 3-byte-hash path aren't counted, as for `hp`: `start` is the first real repeater |
 
 ## Hop policy table
 
@@ -166,10 +166,10 @@ The default rules use it with commands like these:
 fw 2  nm:advlm1   pt:adv     hp:0-4  tl:sendtrk       lb:15 lr:30m ac:drop
 fw 3  nm:advlm2   pt:adv     hp:5-8  tl:sendtrk       lb:15 lr:1h  ac:drop
 fw 4  nm:advlm3   pt:adv     hp:9-63 tl:sendtrk       lb:1  lr:3d  ac:drop
-fw 5  nm:anrqlm1  pt:anonreq hp:0-4  tl:sendtrk       lb:15 lr:30m ac:drop
-fw 6  nm:anrqlm2  pt:anonreq hp:5-8  tl:sendtrk       lb:15 lr:1h  ac:drop
-fw 7  nm:reqlm1   pt:req     hp:0-4  tl:sendtrk       lb:15 lr:30m ac:drop
-fw 8  nm:reqlm2   pt:req     hp:5-8  tl:sendtrk       lb:15 lr:1h  ac:drop
+fw 5  nm:anrqlm1  pt:anonreq hp:0-4  tl:sendtrk       lb:30 lr:30m ac:drop
+fw 6  nm:anrqlm2  pt:anonreq hp:5-8  tl:sendtrk       lb:30 lr:1h  ac:drop
+fw 7  nm:reqlm1   pt:req     hp:0-4  tl:sendtrk       lb:30 lr:30m ac:drop
+fw 8  nm:reqlm2   pt:req     hp:5-8  tl:sendtrk       lb:30 lr:1h  ac:drop
 ```
 
 | Key | Field | Value |
@@ -188,7 +188,14 @@ The sender depends on the packet type:
 
 Other packet types don't match. Dummy `000000` hashes at the start of a path are skipped, so the first real repeater is used. Senders with the same source hash and first repeater share a clock, and a sender heard through different first repeaters gets a clock for each. A rule without `pt` shares each sender's clock between the packet types it sees.
 
-Each rule has its own clock per sender, so rules for different hop ranges never use up each other's allowance. Up to 2340 clocks are kept (585 on STM32): when they're all in use, a new one replaces the one closest to fully recovered. A sender using new keys gets a new allowance each time, so use `tl:pkttrk` for a total cap (as `senddos1`).
+Each rule has its own clock per sender, so rules for different hop ranges never use up each other's allowance. Up to 2048 clocks are kept (512 on STM32): when they're all in use, a new one replaces the one closest to fully recovered, out of the whole table. A sender using new keys gets a new allowance each time, so use `tl:pkttrk` for a total cap (as `senddos1`).
+
+The clocks are kept in one pool of records, with two indexes so a packet never searches the whole table:
+
+- **Hash buckets** find a sender's clock. The sender is hashed to one of 256 buckets (64 on STM32), each a chain of the records in it: about 8 when the table is full. The hash uses a random seed chosen at boot, so senders can't be made up to all land in one bucket.
+- **A tournament tree** finds the clock to replace. Each node holds whichever of its two children has less time left (a free record counts as the least), so the top of the tree is always the record a new sender takes. When a clock changes, only the 11 nodes on its path to the top are updated.
+
+Checking a sender takes a few microseconds whether it's already tracked or new, however full the table is.
 
 When changing a firewall rule, the senders table may need to be updated as follows:
 
@@ -208,15 +215,15 @@ To start a rule's senders over after changing its `pt` or `tl`, replace the rule
 
 ```
 fw senders
-senders: 41 tracked, 46/2340 records, 0 replaced since boot
+senders: 41 tracked, 46/2048 records, 0 replaced since clear
 # rule       tracked     maxed   dropped  window
  2 advlm1         12         0         0  7h30m
  3 advlm2          9         1         4  15h
  4 advlm3         17        17       236  3d
- 5 anrqlm1         2         0         0  7h30m
- 6 anrqlm2         1         0         0  15h
- 7 reqlm1          0         0         0  7h30m
- 8 reqlm2          0         0         0  15h
+ 5 anrqlm1         2         0         0  15h
+ 6 anrqlm2         1         0         0  1d6h
+ 7 reqlm1          0         0         0  15h
+ 8 reqlm2          0         0         0  1d6h
 left over from old rules: 5
 ```
 
@@ -227,13 +234,13 @@ left over from old rules: 5
 | dropped | packets the rule dropped (its match count). On an `ac:fwd` rule they're forwarded instead, marked `fwd` |
 | window | `lb` x `lr`, how far ahead a sender's clock can get |
 
-The first line counts the records in use out of 2340 (585 on STM32). Replaced records are senders whose limits were lost early because the table was full; a growing count means more senders are being tracked than the table can hold. `left over from old rules` counts records from slots that no longer hold a `sendtrk` rule; once the table is full, they are among the first replaced.
+The first line counts the records in use out of 2048 (512 on STM32). Replaced records are senders whose limits were lost early because the table was full, counted since boot or the table was last cleared; a growing count means more senders are being tracked than the table can hold. `left over from old rules` counts records from slots that no longer hold a `sendtrk` rule; once the table is full, they are among the first replaced.
 
 The pages show the same counts in a shorter form, `<slot> <name> <tracked>/<maxed> (<dropped>)`, with `(overwriting)` after the first line when the table is full:
 
 ```
 fw senders1
-senders: 41/2340
+senders: 41/2048
 # rule tracked/maxed (dropped)
 2 advlm1 12/0 (0)
 3 advlm2 9/1 (4)
@@ -241,6 +248,18 @@ senders: 41/2340
 5 anrqlm1 2/0 (0)
 ...
 ```
+
+### Clearing and filling the sender tracking table
+
+`fw senders clear` forgets every sender clock and starts the replaced count over; the rules, the firewall log and the CPU counts stay. `fw clear`, `fw setdefault` and `fw reload` clear the table too.
+
+`fw senders autofill [<n>]` is for testing: it fills the free records (or n of them) with made-up senders, to see how the repeater behaves with a full table of active senders. It never replaces a real sender's record, so on a full table it adds none. The reply is eg. `OK - 2002 added, 2048/2048 records`.
+
+- The made-up senders are spread evenly over the `sendtrk` rules. A rule with `pt:adv` or `pt:anonreq` gets random public key ids, one with `pt:req`, `resp`, `txt` or `path` gets a random source hash and a random first repeater hash of 1-3 bytes, and one without `pt` gets both (2 key ids for every hash id). Rules that can't track a sender (`lb:0`, or a window over about 22 days) get none.
+- Each one has already used part of its allowance, a random amount from almost none to all of it (its clock is 1 minute to the rule's whole window, `lb` x `lr`, ahead of now). The ones that used all of it are maxed: their next packet would be dropped. With `lb:3`, about a third are maxed; with `lb:1`, all of them. They are mixed in with the real senders: when the table is full, a new sender replaces the one with the least time left, real or made up.
+- A made-up hash id can match a real sender by chance (most likely with a 1-byte repeater hash). If that record is maxed, the real sender's packets are dropped until its clock recovers. `fw senders clear` removes them all; they aren't marked, so they can't be removed on their own.
+- The made-up senders never send again, so each one counts down until it is fully recovered, the ones in rules with short windows first (with the default rules, within about 7.5 hours). After that the table is still full, but no longer all active. Run a test soon after the fill; to start over, `fw senders clear` then `fw senders autofill`.
+- Both commands work remotely. `cmds senders` lists them.
 
 ## Channel tracking table
 
@@ -376,6 +395,47 @@ age_s,uptime_s,rule,name,type,route,hops,table,key
 545,85855,-,(none),raw,flood,2,,
 ```
 
+## Firewall CPU time
+
+`fw cpu` shows how much CPU time each rule takes (serial console only), `fw cpu<p>` a page of it (works remotely). Every packet that reaches a rule is timed, from the rule's first check to its decision. `fw cpu clear` resets the counts (works remotely too).
+
+```
+fw cpu
+cpu: 80 ticks per us
+# rule          count    avg_us    max_us   total_ms
+ 0 routepol     18234       0.6       4.1       10.9
+ 1 hoppol       18230       1.1       5.3       20.0
+ 2 advlm1        2210      74.3     146.2      164.2
+ 4 advlm3        5120     289.7     312.4     1483.2
+ 9 wrdrvlm       9204       0.2       1.4        1.8
+ ...
+```
+
+| Column | |
+|---|---|
+| count | packets that reached the rule. Earlier rules decide some packets, so counts usually get smaller down the list |
+| avg_us | the average time per packet, in microseconds |
+| max_us | the slowest single packet |
+| total_ms | all the time the rule has taken, in milliseconds |
+
+The first line shows the clock ticks per microsecond: the CPU speed in MHz where the chip's cycle counter is used (ESP32, STM32), 16 on nRF52 (hardware timer TIMER4, running only while a rule is timed), or 1 where it is timed with `micros()`. nRF52 doesn't use its cycle counter because turning it on changes the core's `micros()` for everything else. Interrupts during a rule are counted in its time, so `max_us` can include some radio interrupt time.
+
+The pages cover the same 6 slots as `fw show<p>` (`fw cpu2` is slots 6-11, with their names on `fw show2`), one line per rule: slot, count, avg_us (one decimal) and total_ms (milliseconds, with one decimal below 10 ms):
+
+```
+fw cpu1
+# cnt avg_us tot_ms
+0 8234 0.6 4.9
+1 18230 1.1 20
+2 2210 74.3 164
+4 5120 289.7 1483
+...
+```
+
+`...` on its own line means a later page has rules. A page with no rules replies with its slot range, eg. `no rules 6-11`. A full page fits counts of up to 6 digits; past that, the lines that don't fit are left out and the reply ends with `+N more` (`fw cpu` on the serial console shows them all, or `fw cpu clear` starts the counts over).
+
+The counts are kept since boot or `fw cpu clear`, in RAM only. A rule's counts start over when it is replaced or its slot emptied, they move with it on `fw insert` / `fw collapse`, and `fw clear` / `setdefault` / `reload` reset them all. A build with `-D FIREWALL_CPU_ENABLED=0` leaves this out (512 bytes of RAM).
+
 ## CLI Reference
 
 Replies (except show pages) can be pasted back as commands. Show pages start with a first line (`firewall on` / `firewall off` for `fw`, `OK` for the others), and end with a `...` line when a later page has data. Changes are live but not saved until `save`.
@@ -391,12 +451,17 @@ Replies (except show pages) can be pasted back as commands. Show pages start wit
 | `fw insert <n>` / `fw collapse <n>` | open slot n / remove empty slot n, moving the rules after it |
 | `fw clear` / `setdefault` / `save` / `reload` | |
 | `fw unsave` | removes the saved rules: the current ones stay, the defaults load at boot (or `fw setdefault`) |
-| `fw senders1` / `senders2` ... | the sender tracking table (`tl:sendtrk`), 4 `sendtrk` rules per page: `senders: <tracked>/<size>` (size: 2340, or 585 on STM32), then the title `# rule tracked/maxed (dropped)`, then `<slot> <name> <tracked>/<maxed> (<dropped>)` per rule, eg. `4 advlm3 7/7 (1234)`. tracked: senders whose limit is still in effect (allowance not fully back); maxed: senders whose next packet would be dropped (with `lb:1` that's every tracked sender); dropped: packets the rule dropped (its match count, as `fw show<p>`; `fwd` after it on an `ac:fwd` rule, which forwards them instead). `(overwriting)`: all <size> are tracked, so a new one replaces the one closest to fully recovered, losing its limits early |
-| `fw senders` | the whole sender tracking table (serial console only): `senders: <tracked> tracked, <in use>/<size> records, <n> replaced since boot` (replaced: records whose limits were lost early because the table was full), then the title `# rule tracked maxed dropped window` and a line for every `sendtrk` rule (as the pages; window: `lb` x `lr`), then `left over from old rules`: clocks of slots that no longer hold a `sendtrk` rule |
+| `fw senders1` / `senders2` ... | the sender tracking table (`tl:sendtrk`), 4 `sendtrk` rules per page: `senders: <tracked>/<size>` (size: 2048, or 512 on STM32), then the title `# rule tracked/maxed (dropped)`, then `<slot> <name> <tracked>/<maxed> (<dropped>)` per rule, eg. `4 advlm3 7/7 (1234)`. tracked: senders whose limit is still in effect (allowance not fully back); maxed: senders whose next packet would be dropped (with `lb:1` that's every tracked sender); dropped: packets the rule dropped (its match count, as `fw show<p>`; `fwd` after it on an `ac:fwd` rule, which forwards them instead). `(overwriting)`: all <size> are tracked, so a new one replaces the one closest to fully recovered, losing its limits early |
+| `fw senders` | the whole sender tracking table (serial console only): `senders: <tracked> tracked, <in use>/<size> records, <n> replaced since clear` (replaced: records whose limits were lost early because the table was full, since boot or `fw senders clear`), then the title `# rule tracked maxed dropped window` and a line for every `sendtrk` rule (as the pages; window: `lb` x `lr`), then `left over from old rules`: clocks of slots that no longer hold a `sendtrk` rule |
+| `fw senders clear` | forgets every sender clock and starts the replaced count over (see [Clearing and filling the sender tracking table](#clearing-and-filling-the-sender-tracking-table)) |
+| `fw senders autofill [<n>]` | for testing: fills the free records (or n of them) with made-up active senders |
 | `fw log1` / `log2` ... `[<n>\|-]` | the firewall log, 5 drops per page, newest first, of all rules, rule n, or no rule matched (see [Firewall log](#firewall-log)) |
 | `fw log [<n>\|-]` | the whole firewall log (serial console only) |
 | `fw log csv [<n>\|-]` | the firewall log as CSV (serial console only) |
 | `fw log clear` | empties the firewall log |
+| `fw cpu` | CPU time per rule: `count avg_us max_us total_ms` (serial console only, see [Firewall CPU time](#firewall-cpu-time)) |
+| `fw cpu<p>` | page p of 6 slots (as `fw show<p>`): `# cnt avg_us tot_ms`, then `slot count avg_us total_ms` per rule |
+| `fw cpu clear` | resets the CPU time counts |
 | `routepol ...` | the same as `fw`, without insert / collapse (fields `nm`, `rh`, `ps`); `show1` ... `show6`: 6 slots per page, `slot name match_count` |
 | `routepol counts` | every route's match count, `slot name matches` (serial console only) |
 | `hoppol` | limits that are set, eg. `txt:12 path:12` |
@@ -405,7 +470,7 @@ Replies (except show pages) can be pasted back as commands. Show pages start wit
 | `hoppol counts` | all 22 entries, `entry limit seen matched` (serial console only) |
 | `hoppol clear` / `setdefault` / `save` / `reload` / `unsave` | |
 | `config show` | the whole firewall, route policy, hop policy, backup mode and reports setup as one script of commands, each table cleared first and saved after, to paste into this or another repeater (serial console only). Regions and stock settings aren't included. While it's pasted, between `fw clear` and the rules, no flood-routed packets are forwarded |
-| `cmds` / `cmds <group>` | the commands this build adds: the groups, or one group's commands (`fw`, `routepol`, `hoppol`, `primary`, `stats`, `reports`, `config`), one reply each so they work remotely. `x[p]`: `x<p>` a page, plain `x` serial console only; `*`: serial console only |
+| `cmds` / `cmds <group>` | the commands this build adds: the groups, or one group's commands (`fw`, `senders`, `routepol`, `hoppol`, `primary`, `stats`, `reports`, `config`), one reply each so they work remotely. `x[p]`: `x<p>` a page, plain `x` serial console only; `*`: serial console only |
 
 Serial console only commands reply remotely with an error naming the paged command to use instead, eg. `Err - fw counts: serial console only, use fw show<p>`.
 
@@ -418,8 +483,9 @@ Saved files: `/fw_rules_v1`, `/route_pol_v1`, `/hop_pol_v1` (text, one entry per
 | `examples/simple_repeater/FirewallTable.h` | rules, checks, `fw` CLI, defaults |
 | `examples/simple_repeater/RoutePolicy.h` | route policy, `routepol` CLI |
 | `examples/simple_repeater/HopPolicy.h` | hop policy, `hoppol` CLI |
-| `examples/simple_repeater/SenderTracking.h` | per-sender allowances, one clock per rule |
+| `examples/simple_repeater/SenderTracking.h` | per-sender allowances, one clock per rule: a record pool with hash buckets (to find a sender) and a tournament tree (the record with the least time left) |
 | `examples/simple_repeater/FirewallLog.h` | the log of recently dropped packets (`fw log`) |
+| `examples/simple_repeater/FirewallCpu.h` | CPU time per rule (`fw cpu`) |
 | `examples/simple_repeater/ChannelTracking.h` | per-channel message allowances |
 | `examples/simple_repeater/PacketTracking.h` | allowance clocks (`ls` slots, and the channels') |
 | `examples/simple_repeater/TableCli.h` | CLI helpers shared by the tables |

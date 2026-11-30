@@ -24,13 +24,14 @@ our work is in the repeater firmware, `examples/simple_repeater/`.
 - StatsHistory.h: 5-minute slots for 24 hours, RAM only (`stats`).
 - Reports.h: `report` replies and alerts on the #repeaters channel (`reports.*`, `alerts.*`).
 - PrimaryRepeater.h: backup mode (`primary`).
+- BurnIn.h: CPU burn-in for battery tests, no transmitting (`burn`).
 - Each module saves its own file and falls back to built-in defaults (eg. FIREWALL_DEFAULT_RULES).
 - Output too long for one reply is serial console only: `<table> show` / `counts`, `fw senders`,
   `stats csv`, `reports show`, `config show`. MyMesh checks with isSerialConsole() and the module prints
   with a `print...(Print&)` function; remotely it replies an error naming the paged command (`show<p>`).
 - `cmds` lists our commands, one reply per group: each module has a `*_HELP` line next to its CLI code
   (static_assert in MyMesh.cpp: at most 159 characters). Update it when a command changes.
-- Docs: docs/firewall_rules.md, stats_history.md, reports.md, backup_repeater.md.
+- Docs: docs/firewall_rules.md, stats_history.md, reports.md, backup_repeater.md, burn_in.md.
 
 ## Changes to stock MeshCore (keep these minimal)
 - Dispatcher: the logTxDeferred / logTxForced / logTxBudgetHold hooks.

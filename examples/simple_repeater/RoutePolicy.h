@@ -8,7 +8,8 @@
 
 // Route policy, for firewall rules with tl:routepol: routes of 1-4 repeater hashes that a flood packet's path
 // must contain, back to back and in order, at the path's start (near the sender, can be faked), end (our side)
-// or anywhere. An entry hash matches a path hash it is the start of (9e matches 9e, 9e12...).
+// or anywhere. An entry hash matches a path hash it is the start of (9e matches 9e, 9e12...). Dummy 3-byte 000000
+// hashes at the path's start (FirewallTable::realHopCount()) aren't part of it: the firewall leaves them out.
 // Loaded at boot from ROUTE_POLICY_FILE, or ROUTE_POLICY_DEFAULT_ROUTES if nothing is saved.
 
 #ifndef ROUTE_POLICY_MAX_ROUTES
@@ -48,14 +49,17 @@ struct RoutePolicyEntry {
   uint8_t position;     // ROUTE_POLICY_START, _END or _ANYWHERE: where in the path the route must be
 };
 static_assert(sizeof(RoutePolicyEntry) == 24, "route policy entry must stay 24 bytes");
+static_assert(ROUTE_POLICY_MAX_ROUTES <= 255, "RoutePolicy keeps its highest slot in use in 8 bits");
 
 class RoutePolicy : private TableCli {
   RoutePolicyEntry _entries[ROUTE_POLICY_MAX_ROUTES];   // entries in slot order, empty slots (hash_count 0) anywhere
   uint32_t _match_counts[ROUTE_POLICY_MAX_ROUTES];        // per slot: times the route made a firewall rule act
   FILESYSTEM* _fs;                                  // where the routes are saved, set by begin()
+  uint8_t _last_used;                               // one past the highest slot holding a route, 0 = none:
+                                                    // findMatch() stops there (updateLastUsed())
 
 public:
-  RoutePolicy(): _entries(), _match_counts(), _fs(nullptr) { }   // zero-filled: every slot starts empty
+  RoutePolicy(): _entries(), _match_counts(), _fs(nullptr), _last_used(0) { }   // zero-filled: every slot starts empty
 
   // At boot (from FirewallTable::begin()): loads the saved routes, or the defaults.
   void begin(FILESYSTEM* fs) {
@@ -196,6 +200,7 @@ public:
       if (any_field) return "rh needed";
       _entries[number] = RoutePolicyEntry();   // reset with an empty config: empty slot
       _match_counts[number] = 0;
+      updateLastUsed();
       return nullptr;
     }
     int other = find(e.hashes, e.hash_size, e.hash_count, e.position);
@@ -203,12 +208,14 @@ public:
 
     _entries[number] = e;
     if (reset) _match_counts[number] = 0;
+    updateLastUsed();
     return nullptr;
   }
 
   // Returns the slot of the first route in the packet's path (flood packets), or -1. A 0-hop path matches none.
+  // Only slots up to the highest one in use are checked (none while there are no routes).
   int findMatch(const uint8_t* path, uint8_t path_hash_size, uint8_t path_hash_count) const {
-    for (int i = 0; i < ROUTE_POLICY_MAX_ROUTES; i++) {
+    for (int i = 0; i < _last_used; i++) {
       const RoutePolicyEntry* e = &_entries[i];
       if (e->hash_count == 0) continue;                 // empty slot
       if (e->hash_size > path_hash_size) continue;     // path hashes too short to compare
@@ -244,6 +251,7 @@ public:
       _entries[i] = RoutePolicyEntry();
       _match_counts[i] = 0;
     }
+    _last_used = 0;
   }
 
   // counts a match for slot 'i' (when a rule acts because of it)
@@ -598,6 +606,17 @@ private:
     e.hash_size = hash_size;
     e.hash_count = hash_count;
     return true;
+  }
+
+  // Sets _last_used, one past the highest slot holding a route (0 if none), after the routes changed
+  void updateLastUsed() {
+    _last_used = 0;
+    for (int i = ROUTE_POLICY_MAX_ROUTES - 1; i >= 0; i--) {
+      if (_entries[i].hash_count != 0) {
+        _last_used = i + 1;
+        break;
+      }
+    }
   }
 
   // slot of the identical entry, or -1

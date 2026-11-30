@@ -59,9 +59,29 @@ class HopPolicy : private TableCli {
   uint32_t _seen_counts[HOP_POLICY_ENTRIES];   // per entry: packets it applied to, as they passed through
   uint32_t _match_counts[HOP_POLICY_ENTRIES];  // per entry: times its limit made a firewall rule act
   FILESYSTEM* _fs;                             // where the limits are saved, set by begin()
+  // per packet property value: the entry that applies to it, -1 = none (eg. adverts have no packet type entry).
+  // Filled from the entry list (getEntry()), so findMatch() looks the entries up instead of checking every one.
+  int8_t _by_packet_type[16];                  // PAYLOAD_TYPE_* 0-15
+  int8_t _by_route_type[4];                    // ROUTE_TYPE_* 0-3
+  int8_t _by_route_bytes[4];                   // path hash width 1-3 (0 unused)
 
 public:
-  HopPolicy(): _fs(nullptr) { clear(); }   // no limits, counts 0
+  HopPolicy(): _fs(nullptr) {   // no limits, counts 0
+    clear();
+    memset(_by_packet_type, -1, sizeof(_by_packet_type));
+    memset(_by_route_type, -1, sizeof(_by_route_type));
+    memset(_by_route_bytes, -1, sizeof(_by_route_bytes));
+    for (int i = 0; i < HOP_POLICY_ENTRIES; i++) {
+      const HopPolicyEntry* e = getEntry(i);
+      if (e->property == HOP_POLICY_PACKET_TYPE && e->value < 16) {
+        _by_packet_type[e->value] = i;
+      } else if (e->property == HOP_POLICY_ROUTE_TYPE && e->value < 4) {
+        _by_route_type[e->value] = i;
+      } else if (e->property == HOP_POLICY_ROUTE_BYTES && e->value < 4) {
+        _by_route_bytes[e->value] = i;
+      }
+    }
+  }
 
   // At boot (from FirewallTable::begin()): loads the saved limits, or the defaults.
   void begin(FILESYSTEM* fs) {
@@ -171,12 +191,18 @@ public:
   }
 
   // Returns the first entry that applies to the packet and whose limit it is over, or -1. Counts the packet as
-  // seen by every entry that applies to it, limit or not.
+  // seen by every entry that applies to it, limit or not: at most 3, its packet type, route type and path hash
+  // width entries, checked in list order (packet types, then route types, then widths), so the first over its
+  // limit is the one a walk through the list would find.
   // 'hop_count': repeaters it has passed (FirewallTable::realHopCount()).
   int findMatch(const mesh::Packet* packet, uint8_t hop_count) {
+    const int8_t applies[3] = { _by_packet_type[packet->getPayloadType() & 0x0F],
+                                _by_route_type[packet->getRouteType() & 0x03],
+                                _by_route_bytes[packet->getPathHashSize() & 0x03] };
     int match = -1;
-    for (int i = 0; i < HOP_POLICY_ENTRIES; i++) {
-      if (!appliesTo(getEntry(i), packet)) continue;
+    for (int k = 0; k < 3; k++) {
+      int i = applies[k];
+      if (i < 0) continue;
       _seen_counts[i]++;
       if (match < 0 && _max_hops[i] != HOP_POLICY_NONE && hop_count > _max_hops[i]) match = i;
     }
@@ -473,14 +499,6 @@ private:
     }
     strcpy(&reply[n], item);
     return n + len;
-  }
-
-  // true if entry 'e' applies to the packet: the packet's property equals the entry's value
-  static bool appliesTo(const HopPolicyEntry* e, const mesh::Packet* packet) {
-    if (e->property == HOP_POLICY_ROUTE_TYPE) return packet->getRouteType() == e->value;
-    if (e->property == HOP_POLICY_ROUTE_BYTES) return packet->getPathHashSize() == e->value;
-    if (e->property == HOP_POLICY_PACKET_TYPE) return packet->getPayloadType() == e->value;
-    return false;
   }
 
   // a limit: 0-64, or '-' for none (HOP_POLICY_NONE). 'out' is unchanged if it isn't valid.

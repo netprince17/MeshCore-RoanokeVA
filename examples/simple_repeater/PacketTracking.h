@@ -18,7 +18,7 @@ public:
   PacketTracking(): _next() { }
 
   // Firewall check: true if a packet is over slot 'slot's allowance of 'limit_burst', then 1 per 'limit_recovery'
-  // seconds (limit_burst 0: always over). Within it: the packet is counted, false. A bad slot: false.
+  // seconds (limit_burst or limit_recovery 0: always over). Within it: the packet is counted, false. A bad slot: false.
   bool isOverLimit(int slot, uint64_t uptime_millis, uint32_t limit_recovery, uint8_t limit_burst) {
     if (slot < 0 || slot >= SLOTS) return false;
     if (limit_burst == 0 || limit_recovery == 0) return true;

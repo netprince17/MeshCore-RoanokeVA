@@ -27,6 +27,7 @@
 #include <helpers/AdvertDataHelpers.h>
 #include <helpers/ArduinoHelpers.h>
 #include <helpers/ClientACL.h>
+#include <helpers/ReplyEchoGuard.h>
 #include <helpers/CommonCLI.h>
 #include <helpers/IdentityStore.h>
 #include <helpers/SimpleMeshTables.h>
@@ -40,6 +41,7 @@
 #include "StatsHistory.h"
 #include "Reports.h"
 #include "PrimaryRepeater.h"
+#include "BurnIn.h"
 
 #ifdef WITH_BRIDGE
 extern AbstractBridge* bridge;
@@ -92,6 +94,7 @@ class MyMesh : public mesh::Mesh, public CommonCLICallbacks {
   bool _logging;
   NodePrefs _prefs;
   ClientACL  acl;
+  ReplyEchoGuard _reply_echo;
   CommonCLI _cli;
   uint8_t reply_data[MAX_PACKET_PAYLOAD];
   uint8_t reply_path[MAX_PATH_SIZE];
@@ -101,9 +104,11 @@ class MyMesh : public mesh::Mesh, public CommonCLICallbacks {
   RegionEntry* load_stack[8];
   RegionEntry* recv_pkt_region;
   TransportKey default_scope;
+  uint32_t last_read_time;
   RateLimiter discover_limiter, anon_limiter;
   FirewallTable firewall;         // rules deciding which received packets are forwarded
   PrimaryRepeater primaries;      // backup mode: relays held back, skipped once a primary relays them
+  BurnIn burn;                    // CPU burn-in: busy work for a set time, to measure the battery draw
 #if !defined(STM32_PLATFORM)
   StatsHistory stats_history;     // repeater stats, 5-minute slots for 24 hours (RAM only)
   Reports reports;                // replies and alerts on the reports channel
@@ -134,10 +139,12 @@ class MyMesh : public mesh::Mesh, public CommonCLICallbacks {
   uint8_t handleAnonOwnerReq(const mesh::Identity& sender, uint32_t sender_timestamp, const uint8_t* data);
   uint8_t handleAnonClockReq(const mesh::Identity& sender, uint32_t sender_timestamp, const uint8_t* data);
   int handleRequest(ClientInfo* sender, uint32_t sender_timestamp, uint8_t* payload, size_t payload_len);
+  int handleRequest(ClientInfo *sender, uint32_t sender_timestamp, uint8_t req_type, uint8_t *payload, size_t payload_len);
   mesh::Packet* createSelfAdvert();
 
   File openAppend(const char* fname);
   bool isLooped(const mesh::Packet* packet, const uint8_t max_counters[]);
+  bool telemHasChanged(ClientInfo* c);
 
 protected:
   float getAirtimeBudgetFactor() const override {
