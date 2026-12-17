@@ -42,6 +42,9 @@
 #include "Reports.h"
 #include "PrimaryRepeater.h"
 #include "BurnIn.h"
+#include "DirectRetry.h"
+#include "NeighborTracking.h"
+#include "EmergencyComms.h"
 
 #ifdef WITH_BRIDGE
 extern AbstractBridge* bridge;
@@ -77,11 +80,11 @@ struct NeighbourInfo {
 };
 
 #ifndef FIRMWARE_BUILD_DATE
-  #define FIRMWARE_BUILD_DATE   "15 Oct 2026"
+  #define FIRMWARE_BUILD_DATE   "3 Dec 2026"
 #endif
 
 #ifndef FIRMWARE_VERSION
-  #define FIRMWARE_VERSION   "v1.18.0"
+  #define FIRMWARE_VERSION   "v1.19.0"
 #endif
 
 #define PACKET_LOG_FILE  "/packet_log"
@@ -109,10 +112,14 @@ class MyMesh : public mesh::Mesh, public CommonCLICallbacks {
   FirewallTable firewall;         // rules deciding which received packets are forwarded
   PrimaryRepeater primaries;      // backup mode: relays held back, skipped once a primary relays them
   BurnIn burn;                    // CPU burn-in: busy work for a set time, to measure the battery draw
-#if !defined(STM32_PLATFORM)
   StatsHistory stats_history;     // repeater stats, 5-minute slots for 24 hours (RAM only)
   Reports reports;                // replies and alerts on the reports channel
-#endif
+  DirectRetry direct;             // direct-routed packets sent: is the next hop heard relaying them, resends
+  NeighborTracking nbr;           // packets heard from each neighbor (last hop): counts, SNR and RSSI (RAM only)
+  EmergencyComms emcom;           // emergency comms level: em:N rules and channels (RAM only)
+  const ClientInfo* cli_client;   // the admin whose CLI command is being handled, nullptr: the serial console
+  bool nbr_ping_remote;           // 'ping <hash>' came from an admin (its result goes to nbr_ping_key)
+  uint8_t nbr_ping_key[PUB_KEY_SIZE];
   uint32_t pending_discover_tag;
   unsigned long pending_discover_until;
   bool region_load_active;
@@ -158,7 +165,6 @@ protected:
   void logRx(mesh::Packet* pkt, int len, float score) override;
   void logTx(mesh::Packet* pkt, int len) override;
   void logTxFail(mesh::Packet* pkt, int len) override;
-#if !defined(STM32_PLATFORM)
   void logTxDeferred() override { stats_history.countTxDeferred(); }
   void logTxForced() override { stats_history.countTxForced(); }
   void logTxBudgetHold() override { stats_history.countTxBudgetHold(); }
@@ -166,8 +172,15 @@ protected:
   void onGroupDataRecv(mesh::Packet* packet, uint8_t type, const mesh::GroupChannel& channel, uint8_t* data,
                        size_t len) override;
   bool sendReportText(const char* text, uint32_t delay_millis);
+  void sendReport(uint32_t delay_millis = 0);
   int countNeighbours();
-#endif
+  void cancelDirectResend(const uint8_t* hash);
+  static int neighbourKeysFor(void* ctx, uint8_t first, const uint8_t* keys[], int max);
+  void sendNbrPing();
+  void cancelNbrPing(uint32_t tag);
+  void sendNbrPingResult();
+  void onTraceRecv(mesh::Packet* packet, uint32_t tag, uint32_t auth_code, uint8_t flags, const uint8_t* path_snrs,
+                   const uint8_t* path_hashes, uint8_t path_len) override;
   int calcRxDelay(float score, uint32_t air_time) const override;
 
   uint32_t getRetransmitDelay(const mesh::Packet* packet) override;

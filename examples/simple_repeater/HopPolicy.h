@@ -5,6 +5,7 @@
 #include <string.h>
 #include "TableFile.h"
 #include "TableCli.h"
+#include "TableLookup.h"
 
 // Hop policy, for firewall rules with tl:hoppol: a fixed list of packet properties (route type, path hash width,
 // packet type), each with an optional hop limit (repeaters passed, as the firewall's hp). A packet matches if it
@@ -24,8 +25,8 @@
 #define HOP_POLICY_ENTRIES       22     // number of entries in the fixed list
 #define HOP_POLICY_PAGE_ENTRIES  5      // entries per 'hoppol show<p>' page (fits large seen / matched counts)
 #define HOP_POLICY_PAGES         ((HOP_POLICY_ENTRIES + HOP_POLICY_PAGE_ENTRIES - 1) / HOP_POLICY_PAGE_ENTRIES)
-// 'cmds hoppol' (one reply), as FIREWALL_HELP
-#define HOP_POLICY_HELP  "hoppol [name:max|name]|show[p]|counts*|clear|setdefault|save|reload|unsave"
+// 'help hoppol' (one reply), as FIREWALL_HELP
+#define HOP_POLICY_HELP  "hoppol [name:max|name]|show<p>|clear|setdefault|save|reload|unsave"
 
 // Default limits (loadDefaults(), when none are saved, or 'hoppol setdefault'): "name:max" pairs, entries not
 // named have no limit. nullptr ends the list.
@@ -36,7 +37,7 @@ static const char* const HOP_POLICY_DEFAULT_LIMITS[] = {
   "path:12",
   "ack:12",
   "txt:12",
-  "trace:8",
+  "trace:16",
   "grpdata:8",
   "multi:8",
   "ctrl:1",
@@ -60,7 +61,7 @@ class HopPolicy : private TableCli {
   uint32_t _match_counts[HOP_POLICY_ENTRIES];  // per entry: times its limit made a firewall rule act
   FILESYSTEM* _fs;                             // where the limits are saved, set by begin()
   // per packet property value: the entry that applies to it, -1 = none (eg. adverts have no packet type entry).
-  // Filled from the entry list (getEntry()), so findMatch() looks the entries up instead of checking every one.
+  // Filled from the entry list (getEntry()), so lookup() looks the entries up instead of checking every one.
   int8_t _by_packet_type[16];                  // PAYLOAD_TYPE_* 0-15
   int8_t _by_route_type[4];                    // ROUTE_TYPE_* 0-3
   int8_t _by_route_bytes[4];                   // path hash width 1-3 (0 unused)
@@ -190,23 +191,28 @@ public:
     return -1;
   }
 
-  // Returns the first entry that applies to the packet and whose limit it is over, or -1. Counts the packet as
-  // seen by every entry that applies to it, limit or not: at most 3, its packet type, route type and path hash
-  // width entries, checked in list order (packet types, then route types, then widths), so the first over its
-  // limit is the one a walk through the list would find.
-  // 'hop_count': repeaters it has passed (FirewallTable::realHopCount()).
-  int findMatch(const mesh::Packet* packet, uint8_t hop_count) {
+  // Firewall check (tl:hoppol): LOOKUP_MATCH if the packet is over the limit of an entry that applies to it, 'entry'
+  // the first such entry; LOOKUP_NO_MATCH if it is within every limit that applies; LOOKUP_NOT_HANDLED if no entry
+  // that applies to it has a limit ('entry' -1 for both). Counts the packet as seen by every entry that applies to
+  // it, limit or not: at most 3, its packet type, route type and path hash width entries, checked in list order
+  // (packet types, then route types, then widths), so the first over its limit is the one a walk through the list
+  // would find. 'hop_count': repeaters it has passed (FirewallTable::realHopCount()).
+  TableLookupResult lookup(const mesh::Packet* packet, uint8_t hop_count, int& entry) {
     const int8_t applies[3] = { _by_packet_type[packet->getPayloadType() & 0x0F],
                                 _by_route_type[packet->getRouteType() & 0x03],
                                 _by_route_bytes[packet->getPathHashSize() & 0x03] };
-    int match = -1;
+    entry = -1;
+    bool limited = false;   // an entry that applies has a limit
     for (int k = 0; k < 3; k++) {
       int i = applies[k];
       if (i < 0) continue;
       _seen_counts[i]++;
-      if (match < 0 && _max_hops[i] != HOP_POLICY_NONE && hop_count > _max_hops[i]) match = i;
+      if (_max_hops[i] == HOP_POLICY_NONE) continue;
+      limited = true;
+      if (entry < 0 && hop_count > _max_hops[i]) entry = i;
     }
-    return match;
+    if (entry >= 0) return LOOKUP_MATCH;
+    return limited ? LOOKUP_NO_MATCH : LOOKUP_NOT_HANDLED;
   }
 
   // Sets limits from "name:max" pairs (max 0-64, '-' none); entries not named don't change. All or nothing.

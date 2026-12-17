@@ -114,6 +114,8 @@ uint8_t MyMesh::handleLoginReq(const mesh::Identity& sender, const uint8_t* secr
     uint8_t perms;
     if (strcmp((char *)data, _prefs.password) == 0) { // check for valid admin password
       perms = PERM_ACL_ADMIN;
+    } else if (_prefs.ro_password[0] && strcmp((char *)data, _prefs.ro_password) == 0) { // check read-only password
+      perms = PERM_ACL_READ_ONLY;
     } else if (strcmp((char *)data, _prefs.guest_password) == 0) { // check guest password
       perms = PERM_ACL_GUEST;
     } else {
@@ -123,7 +125,8 @@ uint8_t MyMesh::handleLoginReq(const mesh::Identity& sender, const uint8_t* secr
       return 0;
     }
 
-    client = acl.putClient(sender, 0);  // add to contacts (if not already known)
+    bool shared_pw = perms != PERM_ACL_ADMIN;
+    client = acl.putClient(sender, 0, shared_pw);  // add to contacts (if not already known)
     if (client == NULL) return 0;
     if (sender_timestamp <= client->last_timestamp) {
       MESH_DEBUG_PRINTLN("Possible login replay attack!");
@@ -132,11 +135,14 @@ uint8_t MyMesh::handleLoginReq(const mesh::Identity& sender, const uint8_t* secr
 
     MESH_DEBUG_PRINTLN("Login success!");
     client->last_timestamp = sender_timestamp;
-    client->permissions &= ~0x03;
-    client->permissions |= perms;
+    if (!shared_pw || client->permissions == 0 || client->shared_login) {  // shared passwords don't change saved entries
+      client->permissions &= ~PERM_ACL_ROLE_MASK;
+      client->permissions |= perms;
+      client->shared_login = shared_pw;
+    }
     memcpy(client->shared_secret, secret, PUB_KEY_SIZE);
 
-    if (perms != PERM_ACL_GUEST) {   // keep number of FS writes to a minimum
+    if (!shared_pw) {   // keep number of FS writes to a minimum
       dirty_contacts_expiry = futureMillis(LAZY_CONTACTS_WRITE_DELAY);
     }
   }
@@ -574,29 +580,23 @@ bool MyMesh::allowPacketForward(const mesh::Packet *packet) {
     }
     if (isLooped(packet, maximums)) {
       MESH_DEBUG_PRINTLN("allowPacketForward: FLOOD packet loop detected!");
-#if !defined(STM32_PLATFORM)
       stats_history.countLooped();
-#endif
       return false;
     }
   }
   // firewall rules, flood packets only. Last, so it only sees (and its advert tracking only counts)
   // floods that passed the checks above.
   if (_prefs.firewall_enabled && packet->isRouteFlood()
-      && !firewall.isPacketAllowedForward(packet, recv_pkt_region, uptime_millis)) {
+      && !firewall.isPacketAllowedForward(packet, recv_pkt_region, uptime_millis, emcom.getLevel())) {
     MESH_DEBUG_PRINTLN("allowPacketForward: FLOOD packet dropped by firewall");
-#if !defined(STM32_PLATFORM)
     stats_history.countFirewallDrop();
-#endif
     return false;
   }
   // backup mode: a primary has already been heard relaying it. After the firewall, so its tracking still
   // sees these packets.
   if (primaries.wasRelayedByPrimary(packet)) {
     MESH_DEBUG_PRINTLN("allowPacketForward: FLOOD packet already relayed by a primary");
-#if !defined(STM32_PLATFORM)
     stats_history.countBackupPktSkipped();
-#endif
     return false;
   }
   return true;
@@ -621,9 +621,8 @@ void MyMesh::logRxRaw(float snr, float rssi, const uint8_t raw[], int len) {
 }
 
 void MyMesh::logRx(mesh::Packet *pkt, int len, float score) {
-#if !defined(STM32_PLATFORM)
-  stats_history.countRx(pkt->getRawLength());
-#endif
+  stats_history.countRx();
+  nbr.noteRx(pkt, _radio->getLastRSSI(), (uint32_t)(uptime_millis / 1000));   // credited to its last hop
 
   // backup mode: a primary relayed this packet, so our relay of it still in the send queue is cancelled
   uint8_t hash[MAX_HASH_SIZE];
@@ -636,12 +635,13 @@ void MyMesh::logRx(mesh::Packet *pkt, int len, float score) {
       if (memcmp(queued, hash, MAX_HASH_SIZE) != 0) continue;
       releasePacket(_mgr->removeOutboundByIdx(i));
       primaries.countCancelled(hash);
-#if !defined(STM32_PLATFORM)
       stats_history.countBackupPktSkipped();
-#endif
       break;
     }
   }
+
+  // direct: the next hop relayed a packet we sent, so our resend of it still in the send queue is cancelled
+  if (direct.noteHeard(pkt, uptime_millis, hash)) cancelDirectResend(hash);
 
 #ifdef WITH_BRIDGE
   if (_prefs.bridge_pkt_src == 1) {
@@ -669,11 +669,15 @@ void MyMesh::logRx(mesh::Packet *pkt, int len, float score) {
 }
 
 void MyMesh::logTx(mesh::Packet *pkt, int len) {
-#if !defined(STM32_PLATFORM)
-  stats_history.countTx(pkt->getRawLength());   // 'len' leaves out a scoped flood's transport codes
+  stats_history.countTx();
   // backup mode: a relay that went out, so no primary was heard relaying it
   if (primaries.isActive() && PrimaryRepeater::isOurRelay(pkt, self_id)) stats_history.countBackupPktSent();
-#endif
+  // nbr: our ping went out, its reply deadline starts; direct: watch for the next hop relaying it (not our ping: a
+  // lost one isn't resent)
+  uint32_t airtime = _radio->getEstAirtimeFor(pkt->getRawLength());
+  if (!nbr.notePingSent(pkt, airtime, _prefs.direct_tx_delay_factor, uptime_millis)) {
+    direct.noteSent(pkt, airtime, _prefs.direct_tx_delay_factor, getExtraAckTransmitCount(), uptime_millis);
+  }
 
 #ifdef WITH_BRIDGE
   if (_prefs.bridge_pkt_src == 0) {
@@ -700,6 +704,8 @@ void MyMesh::logTx(mesh::Packet *pkt, int len) {
 }
 
 void MyMesh::logTxFail(mesh::Packet *pkt, int len) {
+  direct.noteSendFailed(pkt, uptime_millis);   // a resend that couldn't be sent
+  nbr.notePingSendFailed(pkt);                 // our ping, not counted
   if (_logging) {
     File f = openAppend(PACKET_LOG_FILE);
     if (f) {
@@ -916,7 +922,9 @@ void MyMesh::onPeerDataRecv(mesh::Packet *packet, uint8_t type, int sender_idx, 
       if (is_retry) {
         *reply = 0;
       } else {
+        cli_client = client;   // for a reply that comes later ('ping <hash>')
         handleCommand(sender_timestamp, command, reply);
+        cli_client = nullptr;
       }
       int text_len = strlen(reply);
       if (text_len > 0) {
@@ -1150,9 +1158,13 @@ void MyMesh::begin(FILESYSTEM *fs) {
   uint32_t sender_seed;   // random bucket hash for the sender tracking table
   getRNG()->random((uint8_t*)&sender_seed, sizeof(sender_seed));
   firewall.begin(_fs, &region_map, sender_seed);   // after region_map.load(): rules can use region names
-#if !defined(STM32_PLATFORM)
   reports.begin(_fs);
-#endif
+  direct.begin(_fs, self_id.pub_key);
+  uint32_t nbr_seed;   // ping tags and jitter
+  getRNG()->random((uint8_t*)&nbr_seed, sizeof(nbr_seed));
+  nbr.begin(_fs, self_id.pub_key, &MyMesh::neighbourKeysFor, this, nbr_seed);
+  cli_client = nullptr;
+  nbr_ping_remote = false;
   primaries.begin(_fs);
 
   // establish default-scope
@@ -1409,27 +1421,22 @@ static bool isTableCommand(char* command, const char* name) {
   return true;
 }
 
-// 'cmds': the groups of commands we added, then 'cmds <group>' for one group's commands. Each fits one LoRa reply.
-#if !defined(STM32_PLATFORM)
-  #define CMDS_HELP  "cmds fw|senders|routepol|hoppol|primary|stats|reports|alerts|burn|config; x[p]: x<p> a page, plain x serial only; *: serial only"
-#else
-  #define CMDS_HELP  "cmds fw|senders|routepol|hoppol|primary|burn|config; x[p]: x<p> a page, plain x serial only; *: serial only"
-#endif
-#define CONFIG_HELP  "config show*;set fw.enabled 0|1"
-#define CMDS_REPLY_MAX  159   // longest reply text (the reply buffer holds 160 with the NUL, as STATS_HISTORY_REPLY_SIZE)
-static_assert(sizeof(CMDS_HELP) - 1 <= CMDS_REPLY_MAX, "cmds help too long for one reply");
-static_assert(sizeof(CONFIG_HELP) - 1 <= CMDS_REPLY_MAX, "cmds config help too long for one reply");
-static_assert(sizeof(FIREWALL_HELP) - 1 <= CMDS_REPLY_MAX, "cmds fw help too long for one reply");
-static_assert(sizeof(FIREWALL_SENDERS_HELP) - 1 <= CMDS_REPLY_MAX, "cmds senders help too long for one reply");
-static_assert(sizeof(ROUTE_POLICY_HELP) - 1 <= CMDS_REPLY_MAX, "cmds routepol help too long for one reply");
-static_assert(sizeof(HOP_POLICY_HELP) - 1 <= CMDS_REPLY_MAX, "cmds hoppol help too long for one reply");
-static_assert(sizeof(PRIMARY_HELP) - 1 <= CMDS_REPLY_MAX, "cmds primary help too long for one reply");
-static_assert(sizeof(BURN_HELP) - 1 <= CMDS_REPLY_MAX, "cmds burn help too long for one reply");
-#if !defined(STM32_PLATFORM)
-static_assert(sizeof(STATS_HISTORY_HELP) - 1 <= CMDS_REPLY_MAX, "cmds stats help too long for one reply");
-static_assert(sizeof(REPORTS_HELP) - 1 <= CMDS_REPLY_MAX, "cmds reports help too long for one reply");
-static_assert(sizeof(ALERTS_HELP) - 1 <= CMDS_REPLY_MAX, "cmds alerts help too long for one reply");
-#endif
+// 'help': our commands that work over LoRa, then 'help <cmd>' for one command's syntax. Each fits one LoRa reply.
+// Serial-only commands and the settings are in the docs.
+#define HELP_COMMANDS  "fw|routepol|hoppol|chanpol|emcom|primary|stats|direct|nbr|ping|burn\nhelp <cmd> for more"
+#define HELP_REPLY_MAX  159   // longest reply text (the reply buffer holds 160 with the NUL, as STATS_HISTORY_REPLY_SIZE)
+static_assert(sizeof(HELP_COMMANDS) - 1 <= HELP_REPLY_MAX, "help too long for one reply");
+static_assert(sizeof(FIREWALL_HELP) - 1 <= HELP_REPLY_MAX, "help fw too long for one reply");
+static_assert(sizeof(ROUTE_POLICY_HELP) - 1 <= HELP_REPLY_MAX, "help routepol too long for one reply");
+static_assert(sizeof(HOP_POLICY_HELP) - 1 <= HELP_REPLY_MAX, "help hoppol too long for one reply");
+static_assert(sizeof(CHANNEL_POLICY_HELP) - 1 <= HELP_REPLY_MAX, "help chanpol too long for one reply");
+static_assert(sizeof(PRIMARY_HELP) - 1 <= HELP_REPLY_MAX, "help primary too long for one reply");
+static_assert(sizeof(BURN_HELP) - 1 <= HELP_REPLY_MAX, "help burn too long for one reply");
+static_assert(sizeof(STATS_HISTORY_HELP) - 1 <= HELP_REPLY_MAX, "help stats too long for one reply");
+static_assert(sizeof(DIRECT_HELP) - 1 <= HELP_REPLY_MAX, "help direct too long for one reply");
+static_assert(sizeof(NBR_HELP) - 1 <= HELP_REPLY_MAX, "help nbr too long for one reply");
+static_assert(sizeof(PING_HELP) - 1 <= HELP_REPLY_MAX, "help ping too long for one reply");
+static_assert(sizeof(EMCOM_HELP) - 1 <= HELP_REPLY_MAX, "help emcom too long for one reply");
 
 // For commands whose output only fits the serial console: true if 'command' came from it (sender_timestamp 0), else
 // "Err - <command>: serial console only, use <instead>" in 'reply' and false.
@@ -1534,10 +1541,8 @@ void MyMesh::handleCommand(uint32_t sender_timestamp, char *command, char *reply
       if (isSerialConsole(command, sender_timestamp, "fw show<p>", reply)) firewall.printCounts(Serial, _prefs.firewall_enabled);
     } else if (strcmp(command, "fw senders") == 0 && sender_timestamp == 0) {
       firewall.printSenders(Serial, uptime_millis);
-#if FIREWALL_LOG_ENABLED
     } else if (sender_timestamp == 0 && firewall.printLog(Serial, &command[2], uptime_millis)) {
       // 'fw log' / 'fw log <n>' / 'fw log -': printed
-#endif
 #if FIREWALL_CPU_ENABLED
     } else if (sender_timestamp == 0 && firewall.printCpu(Serial, &command[2])) {
       // 'fw cpu' / 'fw cpu clear': printed ('fw cpu<p>' is a page, from handleCommand())
@@ -1561,7 +1566,14 @@ void MyMesh::handleCommand(uint32_t sender_timestamp, char *command, char *reply
     } else {
       firewall.getHopPolicy()->handleCommand(&command[6], reply);
     }
-#if !defined(STM32_PLATFORM)
+  } else if (isTableCommand(command, "chanpol")) {
+    if (strcmp(command, "chanpol show") == 0) {
+      if (isSerialConsole(command, sender_timestamp, "chanpol show<p>", reply)) firewall.getChannelPolicy()->printAll(Serial);
+    } else if (strcmp(command, "chanpol counts") == 0) {
+      if (isSerialConsole(command, sender_timestamp, "chanpol show<p>", reply)) firewall.getChannelPolicy()->printCounts(Serial);
+    } else {
+      firewall.getChannelPolicy()->handleCommand(&command[7], reply);
+    }
   } else if (isTableCommand(command, "stats")) {   // 'stats', 'stats all|csv', 'stats <minutes>' or 'stats +<minutes>'
     const char* p = &command[5];
     while (*p == ' ') p++;
@@ -1585,14 +1597,32 @@ void MyMesh::handleCommand(uint32_t sender_timestamp, char *command, char *reply
         stats_history.formatSlot(minutes, reply);
       }
     }
-#endif
-#if !defined(STM32_PLATFORM)
   } else if (strcmp(command, "reports show") == 0) {   // every setting as 'set' commands, and the alert state
     if (isSerialConsole(command, sender_timestamp, "get reports / get alerts", reply)) {
       reports.printAll(Serial, uptime_millis);
     }
   } else if (reports.handleCommand(command, reply)) {   // set / get reports.* and alerts.*
-#endif
+  } else if (isTableCommand(command, "direct")) {   // direct-routed packets: is the next hop heard relaying them
+    if (strcmp(command, "direct show") == 0) {
+      if (isSerialConsole(command, sender_timestamp, "direct show<p>", reply)) direct.printAll(Serial, uptime_millis);
+    } else {
+      direct.handleCommand(&command[6], reply, uptime_millis);
+    }
+  } else if (direct.handleSetting(command, reply)) {   // set / get direct.*
+  } else if (nbr.handleSetting(command, reply)) {   // set / get nbr.*
+  } else if (isTableCommand(command, "nbr")) {   // packets heard from each neighbor, pings
+    if (strcmp(command, "nbr show") == 0) {
+      if (isSerialConsole(command, sender_timestamp, "nbr show<p>", reply)) {
+        nbr.printAll(Serial, (uint32_t)(uptime_millis / 1000));
+      }
+    } else {
+      nbr.handleCommand(&command[3], reply, (uint32_t)(uptime_millis / 1000));
+    }
+  } else if (isTableCommand(command, "ping")) {   // one neighbor pinged now: the reply comes later
+    if (nbr.handlePing(&command[4], reply)) {
+      nbr_ping_remote = cli_client != nullptr;   // the result goes to whoever asked (sendNbrPingResult())
+      if (nbr_ping_remote) memcpy(nbr_ping_key, cli_client->id.pub_key, PUB_KEY_SIZE);
+    }
   } else if (isTableCommand(command, "primary")) {   // backup mode
     if (strcmp(command, "primary show") == 0) {
       if (isSerialConsole(command, sender_timestamp, "primary show<p>", reply)) primaries.printAll(Serial);
@@ -1601,27 +1631,35 @@ void MyMesh::handleCommand(uint32_t sender_timestamp, char *command, char *reply
     }
   } else if (isTableCommand(command, "burn")) {   // CPU burn-in, no transmitting
     burn.handleCommand(&command[4], reply, board);
-  } else if (isTableCommand(command, "cmds")) {   // the commands we added, one group per reply (fits LoRa)
-    const char* group = &command[4];
-    while (*group == ' ') group++;
-    const char* help = CMDS_HELP;   // no / an unknown group: the group list
-    if (strcmp(group, "fw") == 0) help = FIREWALL_HELP;
-    else if (strcmp(group, "senders") == 0) help = FIREWALL_SENDERS_HELP;
-    else if (strcmp(group, "routepol") == 0) help = ROUTE_POLICY_HELP;
-    else if (strcmp(group, "hoppol") == 0) help = HOP_POLICY_HELP;
-    else if (strcmp(group, "primary") == 0) help = PRIMARY_HELP;
-#if !defined(STM32_PLATFORM)
-    else if (strcmp(group, "stats") == 0) help = STATS_HISTORY_HELP;
-    else if (strcmp(group, "reports") == 0) help = REPORTS_HELP;
-    else if (strcmp(group, "alerts") == 0) help = ALERTS_HELP;
-#endif
-    else if (strcmp(group, "burn") == 0) help = BURN_HELP;
-    else if (strcmp(group, "config") == 0) help = CONFIG_HELP;
-    strcpy(reply, help);
+  } else if (isTableCommand(command, "emcom")) {   // emergency comms level (the alert is sent from loop())
+    emcom.handleCommand(&command[5], reply, uptime_millis);
+    if (memcmp(reply, "Err", 3) != 0) {   // how many em:N rules the level switches on, and a firewall that's off
+      int n = strlen(reply);
+      if (emcom.getLevel() != 0) n += sprintf(&reply[n], ", em rules on: %d", firewall.countEmcomRules(emcom.getLevel()));
+      if (!_prefs.firewall_enabled) strcpy(&reply[n], " (firewall off)");
+    }
+  } else if (isTableCommand(command, "help")) {   // our commands that work over LoRa, one per reply
+    const char* name = &command[4];
+    while (*name == ' ') name++;
+    const char* help = nullptr;
+    if (*name == 0) help = HELP_COMMANDS;
+    else if (strcmp(name, "fw") == 0) help = FIREWALL_HELP;
+    else if (strcmp(name, "routepol") == 0) help = ROUTE_POLICY_HELP;
+    else if (strcmp(name, "hoppol") == 0) help = HOP_POLICY_HELP;
+    else if (strcmp(name, "chanpol") == 0) help = CHANNEL_POLICY_HELP;
+    else if (strcmp(name, "primary") == 0) help = PRIMARY_HELP;
+    else if (strcmp(name, "stats") == 0) help = STATS_HISTORY_HELP;
+    else if (strcmp(name, "direct") == 0) help = DIRECT_HELP;
+    else if (strcmp(name, "nbr") == 0) help = NBR_HELP;
+    else if (strcmp(name, "ping") == 0) help = PING_HELP;
+    else if (strcmp(name, "burn") == 0) help = BURN_HELP;
+    else if (strcmp(name, "emcom") == 0) help = EMCOM_HELP;
+    if (help != nullptr) strcpy(reply, help);
+    else strcpy(reply, "Err - help <cmd>, see help");
   } else if (strcmp(command, "config show") == 0) {
-    // the firewall, route / hop policy, backup mode and reports settings as one script of commands that recreate
+    // the firewall, route / hop / channel policy, backup mode and reports settings as one script of commands that recreate
     // them (each table cleared first, then saved), to paste into this or another repeater: serial console only
-    if (isSerialConsole(command, sender_timestamp, "fw show<p>, routepol show<p>, hoppol show<p>, primary show<p>",
+    if (isSerialConsole(command, sender_timestamp, "fw show<p>, routepol show<p>, hoppol show<p>, chanpol show<p>, primary show<p>",
                         reply)) {
       Serial.print("fw clear\n");
       firewall.printAll(Serial, _prefs.firewall_enabled);   // set fw.enabled, then every rule
@@ -1629,13 +1667,21 @@ void MyMesh::handleCommand(uint32_t sender_timestamp, char *command, char *reply
       firewall.getRoutePolicy()->printAll(Serial);
       Serial.print("routepol save\n");
       firewall.getHopPolicy()->printAll(Serial);   // every entry, '-' for none
-      Serial.print("hoppol save\n");
+      Serial.print("hoppol save\nchanpol clear\n");
+      firewall.getChannelPolicy()->printAll(Serial);
+      Serial.print("chanpol save\n");
       primaries.printCommands(Serial);
       Serial.print("primary save\n");
-#if !defined(STM32_PLATFORM)
       reports.printSettings(Serial);   // each 'set' saves itself
-#endif
+      direct.printSettings(Serial);
+      nbr.printSettings(Serial);
     }
+  } else if (strcmp(command, "region clear") == 0) {   // every region but '*' (stock has only 'region remove')
+    region_map.clear();
+    region_map.setHomeRegion(nullptr);
+    region_map.setDefaultRegion(nullptr);
+    onDefaultRegionChanged(nullptr);   // our own packets are no longer scoped to a removed region
+    strcpy(reply, "OK - all regions cleared, not saved");
   } else{
     _cli.handleCommand(sender_timestamp, command, reply);  // common CLI commands
   }
@@ -1730,7 +1776,6 @@ void MyMesh::loop() {
   uptime_millis += now - last_millis;
   last_millis = now;
 
-#if !defined(STM32_PLATFORM)
   if (stats_history.isNoisefloorSampleDue(uptime_millis) && radio_driver.isInRecvMode()) {
     stats_history.addNoisefloorSample(radio_driver.getCurrentRSSI());
   }
@@ -1749,10 +1794,124 @@ void MyMesh::loop() {
     int n = reports.checkAlerts(uptime_millis, primaries.isActive(), stats_history, alerts);
     for (int i = 0; i < n; i++) sendReportText(alerts[i], 0);
   }
-#endif
+  if (reports.isReplyDue(uptime_millis)) sendReport();   // the held 'report' reply
+
+  // emergency comms: ends an emergency whose time is up; starts, changes and ends go out as alerts (alerts.enabled,
+  // but not held back by the quiet time after boot or alerts.cooldown: they come from an admin's command)
+  emcom.loop(uptime_millis);
+  const char* emcom_alert = emcom.takeAlert();
+  if (emcom_alert != nullptr && reports.isAlertsEnabled()) sendReportText(emcom_alert, 0);
+
+  // direct: deadlines passed, and resends of packets the next hop wasn't heard relaying (direct.mode 2)
+  uint8_t raw_len;
+  const uint8_t* raw;
+  while ((raw = direct.takeResend(uptime_millis, raw_len)) != nullptr) {
+    mesh::Packet* pkt = obtainNewPacket();
+    if (pkt != NULL && pkt->readFrom(raw, raw_len)) {
+      sendPacket(pkt, DirectRetry::resendPriority(pkt), getDirectRetransmitDelay(pkt));   // as stock relays it
+    } else {
+      if (pkt != NULL) releasePacket(pkt);
+      direct.noteResendSkipped(uptime_millis);
+    }
+  }
+  uint8_t stale[MAX_HASH_SIZE];
+  while (direct.takeStaleResend(stale)) cancelDirectResend(stale);   // waited too long in the send queue
+
+  sendNbrPing();         // nbr.ping.interval or 'ping <hash>': the next neighbor's ping, when due
+  sendNbrPingResult();   // 'ping <hash>': its result, when it's in
 }
 
-#if !defined(STM32_PLATFORM)
+// nbr: a ping due now, a TRACE routed through one neighbor, which relays it back to us (onTraceRecv())
+void MyMesh::sendNbrPing() {
+  uint32_t tag;
+  while (nbr.takeStalePing(uptime_millis, tag)) cancelNbrPing(tag);   // waited too long in the send queue
+  uint8_t hash[4], hash_len, flags;
+  while (nbr.takePing(uptime_millis, (uint32_t)(uptime_millis / 1000), hash, hash_len, flags, tag)) {
+    mesh::Packet* pkt = createTrace(tag, 0, flags);
+    if (pkt == NULL) {
+      nbr.notePingNotMade(tag);   // packet pool empty: this turn is skipped
+      return;
+    }
+    sendDirect(pkt, hash, hash_len);
+  }
+}
+
+// nbr: takes our ping with 'tag' out of the send queue, if it's still there
+void MyMesh::cancelNbrPing(uint32_t tag) {
+  for (int i = 0; i < _mgr->getOutboundTotal(); i++) {
+    mesh::Packet* q = _mgr->getOutboundByIdx(i);
+    if (q->getPayloadType() != PAYLOAD_TYPE_TRACE || q->path_len != 0 || q->payload_len < 4) continue;
+    if (memcmp(q->payload, &tag, 4) != 0) continue;
+    releasePacket(_mgr->removeOutboundByIdx(i));
+    return;
+  }
+}
+
+// nbr: a TRACE that reached the end of its route; our ping's reply is counted
+void MyMesh::onTraceRecv(mesh::Packet* packet, uint32_t tag, uint32_t auth_code, uint8_t flags,
+                         const uint8_t* path_snrs, const uint8_t* path_hashes, uint8_t path_len) {
+  nbr.noteTrace(packet, tag, path_snrs, path_hashes, path_len, _radio->getLastRSSI(), uptime_millis,
+                (uint32_t)(uptime_millis / 1000));
+}
+
+// nbr: the result of 'ping <hash>', once it's in: printed on the serial console, or sent to the admin who asked
+// as a CLI reply (as onPeerDataRecv() sends one: direct if we know their path, else flood-routed)
+void MyMesh::sendNbrPingResult() {
+  uint8_t temp[5 + NBR_REPLY_MAX + 1];
+  char* text = (char*)&temp[5];
+  if (!nbr.takePingResult(text)) return;
+  if (!nbr_ping_remote) {
+    Serial.print("  -> ");
+    Serial.println(text);
+    return;
+  }
+  ClientInfo* client = acl.getClient(nbr_ping_key, PUB_KEY_SIZE);
+  if (client == NULL || !client->isAdmin()) return;   // no longer an admin here
+  uint32_t timestamp = getRTCClock()->getCurrentTimeUnique();
+  memcpy(temp, &timestamp, 4);
+  temp[4] = (TXT_TYPE_CLI_DATA << 2);
+  int len = 5 + strlen(text);
+  _reply_echo.note(temp, len);
+  mesh::Packet* reply = createDatagram(PAYLOAD_TYPE_TXT_MSG, client->id, client->shared_secret, temp, len);
+  if (reply == NULL) return;
+  if (client->out_path_len != OUT_PATH_UNKNOWN) {
+    sendDirect(reply, client->out_path, client->out_path_len, CLI_REPLY_DELAY_MILLIS);
+  } else if (!default_scope.isNull()) {
+    sendFloodScoped(default_scope, reply, CLI_REPLY_DELAY_MILLIS, _prefs.path_hash_mode + 1);
+  } else {
+    sendFlood(reply, CLI_REPLY_DELAY_MILLIS, _prefs.path_hash_mode + 1);
+  }
+}
+
+// nbr: the stock neighbor table's public keys starting with byte 'first', heard in the last 7 days (as
+// countNeighbours())
+int MyMesh::neighbourKeysFor(void* ctx, uint8_t first, const uint8_t* keys[], int max) {
+  int n = 0;
+#if MAX_NEIGHBOURS
+  MyMesh* self = (MyMesh*)ctx;
+  uint32_t now = self->getRTCClock()->getCurrentTime();
+  for (int i = 0; i < MAX_NEIGHBOURS && n < max; i++) {
+    const NeighbourInfo& nb = self->neighbours[i];
+    if (nb.heard_timestamp == 0 || now - nb.heard_timestamp > 7UL * 24 * 60 * 60) continue;
+    if (nb.id.pub_key[0] == first) keys[n++] = nb.id.pub_key;
+  }
+#endif
+  return n;
+}
+
+// direct: takes our resend with packet hash 'hash' out of the send queue, if it's still there
+void MyMesh::cancelDirectResend(const uint8_t* hash) {
+  uint8_t queued[MAX_HASH_SIZE];
+  for (int i = 0; i < _mgr->getOutboundTotal(); i++) {
+    mesh::Packet* q = _mgr->getOutboundByIdx(i);
+    if (!q->isRouteDirect()) continue;
+    q->calculatePacketHash(queued);
+    if (memcmp(queued, hash, MAX_HASH_SIZE) != 0) continue;
+    releasePacket(_mgr->removeOutboundByIdx(i));
+    return;
+  }
+}
+
 // the reports channel, while reports are on
 int MyMesh::searchChannelsByHash(const uint8_t* hash, mesh::GroupChannel channels[], int max_matches) {
   if (max_matches > 0 && reports.isChannel(hash)) {
@@ -1762,12 +1921,18 @@ int MyMesh::searchChannelsByHash(const uint8_t* hash, mesh::GroupChannel channel
   return 0;
 }
 
-// a message on the reports channel: reply if it's a report request for this repeater (Reports::acceptRequest())
+// a message on the reports channel (Reports::acceptRequest()): 'report <name>' for this repeater is answered here,
+// a 'report' reply is held and sent from loop(), any other message may push a held reply back
 void MyMesh::onGroupDataRecv(mesh::Packet* packet, uint8_t type, const mesh::GroupChannel& channel, uint8_t* data,
                              size_t len) {
   uint32_t delay_millis;
   if (!reports.acceptRequest(packet, type, data, len, region_map, _prefs.node_name, getRNG(), uptime_millis,
                              delay_millis)) return;
+  sendReport(delay_millis);
+}
+
+// the report reply, made now (current readings) and queued with 'delay_millis'
+void MyMesh::sendReport(uint32_t delay_millis) {
   char text[REPORTS_MAX_TEXT + 1];
   reports.formatReport(text, sizeof(text), FIRMWARE_VERSION, uptime_millis, board.getBattMilliVolts(),
                        countNeighbours(), stats_history);
@@ -1804,12 +1969,13 @@ bool MyMesh::sendReportText(const char* text, uint32_t delay_millis) {
   sendPacket(pkt, 1, delay_millis);
   return true;
 }
-#endif
 
 // To check if there is pending work
 bool MyMesh::hasPendingWork() const {
 #if defined(WITH_BRIDGE)
   if (bridge.isRunning()) return true;  // bridge needs WiFi radio, can't sleep
 #endif
+  if (reports.isReplyPending()) return true;   // a held 'report' reply, sent from loop()
+  if (direct.isWaiting()) return true;         // a resend may be due, sent from loop()
   return _mgr->getOutboundTotal() > 0;
 }

@@ -2,6 +2,7 @@
 
 #include <stdint.h>
 #include <string.h>
+#include "TableLookup.h"
 
 // Per-sender allowances (firewall tl:sendtrk with lb / lr). Every sendtrk rule has its own clock for each sender, so
 // rules (eg. hop bands) never share or double count an allowance. The sender is:
@@ -20,18 +21,10 @@
 //                     updates only its path to the root.
 
 #ifndef SENDER_TRACKING_SIZE
-  #if defined(STM32_PLATFORM)
-    #define SENDER_TRACKING_SIZE      512      // ~5.3 KB, STM32WL only has 64 KB RAM
-  #else
-    #define SENDER_TRACKING_SIZE      2048     // ~21 KB
-  #endif
+  #define SENDER_TRACKING_SIZE      2048     // ~21 KB
 #endif
 #ifndef SENDER_TRACKING_BUCKETS
-  #if defined(STM32_PLATFORM)
-    #define SENDER_TRACKING_BUCKETS   64       // ~8 records per bucket when full
-  #else
-    #define SENDER_TRACKING_BUCKETS   256      // ~8 records per bucket when full
-  #endif
+  #define SENDER_TRACKING_BUCKETS   256      // ~8 records per bucket when full
 #endif
 
 #define SENDER_TRACKING_MAX_RULES       32     // rule slots a record can hold (5 bits in its link)
@@ -127,33 +120,33 @@ public:
     return ((uint32_t)key[0] << 24) | ((uint32_t)key[1] << 16) | ((uint32_t)key[2] << 8) | (uint32_t)key[3];
   }
 
-  // Firewall check (tl:sendtrk) for rule slot 'rule': true if the packet is over its sender's allowance of
-  // 'limit_burst', then 1 per 'limit_recovery' seconds (rounded up to whole minutes). Within it: the packet is
-  // counted, false. Adverts: the signed public key. Anon requests: the public key after the dest hash (can't be
-  // verified). req / resp / txt / path: the source hash and first repeater hash (can't be verified). Other packet
-  // types, a payload too short, or a rule slot past SENDER_TRACKING_MAX_RULES: false (not handled). Expects Packet.h
-  // to be included first, as MyMesh.h does.
-  bool isOverLimit(const mesh::Packet* packet, int rule, uint64_t uptime_millis, uint32_t limit_recovery,
-                   uint8_t limit_burst) {
-    if (rule < 0 || rule >= SENDER_TRACKING_MAX_RULES) return false;
+  // Firewall check (tl:sendtrk) for rule slot 'rule': LOOKUP_MATCH if the packet is over its sender's allowance
+  // of 'limit_burst', then 1 per 'limit_recovery' seconds (rounded up to whole minutes). Within it: the packet is
+  // counted, LOOKUP_NO_MATCH. Adverts: the signed public key. Anon requests: the public key after the dest hash
+  // (can't be verified). req / resp / txt / path: the source hash and first repeater hash (can't be verified).
+  // Other packet types, a payload too short, or a rule slot past SENDER_TRACKING_MAX_RULES: LOOKUP_NOT_HANDLED.
+  // Expects Packet.h to be included first, as MyMesh.h does.
+  TableLookupResult lookup(const mesh::Packet* packet, int rule, uint64_t uptime_millis, uint32_t limit_recovery,
+                           uint8_t limit_burst) {
+    if (rule < 0 || rule >= SENDER_TRACKING_MAX_RULES) return LOOKUP_NOT_HANDLED;
     uint8_t type = packet->getPayloadType();
     uint32_t id;
     if (type == PAYLOAD_TYPE_ADVERT) {
-      if (packet->payload_len < PUB_KEY_SIZE) return false;
+      if (packet->payload_len < PUB_KEY_SIZE) return LOOKUP_NOT_HANDLED;
       id = keyIdOf(packet->payload);
     } else if (type == PAYLOAD_TYPE_ANON_REQ) {
-      if (packet->payload_len < PATH_HASH_SIZE + PUB_KEY_SIZE) return false;
+      if (packet->payload_len < PATH_HASH_SIZE + PUB_KEY_SIZE) return LOOKUP_NOT_HANDLED;
       id = keyIdOf(&packet->payload[PATH_HASH_SIZE]);
     } else if (type == PAYLOAD_TYPE_REQ || type == PAYLOAD_TYPE_RESPONSE || type == PAYLOAD_TYPE_TXT_MSG
                || type == PAYLOAD_TYPE_PATH) {
-      if (packet->payload_len < 2 * PATH_HASH_SIZE) return false;
+      if (packet->payload_len < 2 * PATH_HASH_SIZE) return LOOKUP_NOT_HANDLED;
       id = hashIdOf(packet->payload[PATH_HASH_SIZE], packet);
     } else {
-      return false;   // not a packet type this table handles
+      return LOOKUP_NOT_HANDLED;   // not a packet type this table handles
     }
     uint32_t minutes = (limit_recovery + 59) / 60;   // senders are tracked in whole minutes
     if (minutes > 0xFFFF) minutes = 0xFFFF;
-    return !add(id, (uint8_t)rule, uptime_millis, (uint16_t)minutes, limit_burst);
+    return add(id, (uint8_t)rule, uptime_millis, (uint16_t)minutes, limit_burst) ? LOOKUP_NO_MATCH : LOOKUP_MATCH;
   }
 
   // For 'fw senders', before getRecord(): moves clocks that are behind now up to now, so a clock left untouched for

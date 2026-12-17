@@ -23,9 +23,9 @@
 #define PRIMARY_PAGE_SLOTS    6              // slots per 'primary show<p>' page (fits large counts, as fw)
 #define PRIMARY_PAGES         ((PRIMARY_SLOTS + PRIMARY_PAGE_SLOTS - 1) / PRIMARY_PAGE_SLOTS)
 
-#define PRIMARY_USAGE  "use: primary [<0-15> [<hash>|-]|holdoff [<0-20>]|save|unsave|reload|clearall|show<p>]"
-// 'cmds primary' (one reply), as FIREWALL_HELP
-#define PRIMARY_HELP   "primary [<0-15> [<hash>|-]]|holdoff [<0-20>]|show[p]|save|unsave|reload|clearall"
+#define PRIMARY_USAGE  "use: primary [<0-15> [<hash>|-]|holdoff [<0-20>]|save|unsave|reload|clear|show<p>]"
+// 'help primary' (one reply), as FIREWALL_HELP
+#define PRIMARY_HELP   "primary [<0-15> [<hash>|-]]|holdoff [<0-20>]|show<p>|clear|save|reload|unsave"
 
 class PrimaryRepeater {
   uint8_t _hash[PRIMARY_SLOTS][PRIMARY_HASH_MAX];     // 'primary <n>'
@@ -113,11 +113,11 @@ public:
     return true;
   }
 
-  // The settings as 'primary' commands that recreate them, one per line (for 'config show'): clearall, the
+  // The settings as 'primary' commands that recreate them, one per line (for 'config show'): clear, the
   // hold-off, then each slot in use. Not saved until 'primary save'.
   void printCommands(Print& out) const {
     char line[40];
-    out.print("primary clearall\n");
+    out.print("primary clear\n");
     sprintf(line, "primary holdoff %d\n", _holdoff);
     out.print(line);
     for (int i = 0; i < PRIMARY_SLOTS; i++) {
@@ -154,7 +154,7 @@ public:
   //   primary holdoff [<n>]    shows or sets the hold-off: 0 (off) or 1-20 times the packet's airtime
   //   primary save | unsave | reload    saves to / removes / loads again PRIMARY_FILE (changes stay in memory until
   //                            saved; unsave keeps the current settings until a reboot)
-  //   primary clearall         empties every slot (the hold-off stays), not saved
+  //   primary clear            empties every slot (the hold-off stays), not saved
   //   primary show             every slot in use, serial console only: handled by MyMesh (printAll())
   //   primary show<p>          page p of PRIMARY_PAGE_SLOTS slots: "primary on holdoff=10" / "primary off ...",
   //                            then "slot hash skipped" lines (relays skipped since boot) for the slots in use
@@ -213,7 +213,7 @@ public:
       } else {
         strcpy(reply, "OK - saved settings loaded");
       }
-    } else if (isWord(word, word_len, "clearall")) {
+    } else if (isWord(word, word_len, "clear")) {
       uint8_t old_hash[PRIMARY_SLOTS][PRIMARY_HASH_MAX], old_len[PRIMARY_SLOTS];
       keepSlots(old_hash, old_len);
       memset(_hash_len, 0, sizeof(_hash_len));

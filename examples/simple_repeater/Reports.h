@@ -8,7 +8,10 @@
 
 // Reports and alerts on a channel (by default the #repeaters hashtag channel), sent scoped to one region:
 // Replies (reports.enabled, off by default) and alerts (alerts.enabled, on by default) are switched separately:
-//   'report'        every repeater with reports on replies (random 1-30 s delay), at most once per cooldown
+//   'report'        every repeater with reports on replies, at most once per cooldown: after a random 1-8 s, plus
+//                   8 s per hop the request travelled, so closer repeaters answer first. While the reply waits, any
+//                   other message heard on the channel less than 3 s before it's due pushes it 3 s later; once the
+//                   pushes would pass reports.hops.max x 8 s in all, the reply is dropped (the cooldown stays).
 //   'report <name>' only the repeater with that name (not case-sensitive) replies, after 1-3 s, no cooldown
 //   alerts          battery warn / low / crit (the slot's median reading), RX airtime high, noise floor up, primary
 //                   missed (backup mode: relays sent because no primary relayed them): each after 2 completed
@@ -19,10 +22,7 @@
 // Only requests sent in the region, and relayed at most reports.hops.max times, are answered; replies and alerts are
 // relayed at most that many times too. Settings: 'set' / 'get' reports.* and alerts.*, saved in REPORTS_FILE.
 // MyMesh only hooks it up: the channel, creating and sending the packets, and the values only it has.
-// Expects Mesh.h, RegionMap.h and Utils.h to be included first, as MyMesh.h does. Not built for STM32 (it needs
-// the stats history).
-
-#if !defined(STM32_PLATFORM)
+// Expects Mesh.h, RegionMap.h, Utils.h and FirewallTable.h (realHopCount()) to be included first, as MyMesh.h does.
 
 #define REPORTS_FILE                 "/reports_v1"   // saved settings: one 'set' line each ("reports.enabled 1")
 
@@ -35,8 +35,9 @@
 
 #define REPORTS_MAX_HOPS             8         // reports.hops.max at most
 #define REPORTS_MAX_TEXT             150       // "<name>: <text>" in a channel message
-#define REPORTS_REPLY_DELAY_MIN      1000      // 'report': random delay, so repeaters don't all reply at once (ms)
-#define REPORTS_REPLY_DELAY_MAX      30000
+#define REPORTS_HOP_DELAY            8000      // 'report': a random 1 s to this, plus this per hop the request travelled (ms)
+#define REPORTS_REPLY_GAP            3000      // 'report': a message heard less than this before the reply pushes it this
+                                               // much later (ms)
 #define REPORTS_NAMED_DELAY_MIN      1000      // 'report <name>': only one repeater replies (ms)
 #define REPORTS_NAMED_DELAY_MAX      3000
 #define REPORTS_ALERT_START_MILLIS   (15UL * 60 * 1000)   // no alerts this soon after boot, eg. boot loops
@@ -45,9 +46,6 @@
 #define REPORTS_BATTERY_LEVELS       3         // battery alerts, least severe first: warn, low, crit
 #define REPORTS_BATTERY_CRIT         2         // the crit level: no re-arm, it repeats every cooldown while low
 
-// 'cmds reports' and 'cmds alerts' (one reply each): * = serial console only
-#define REPORTS_HELP  "set|get reports.enabled|channel.key|channel.region|hops.max|cooldown; get reports; reports show*"
-#define ALERTS_HELP   "set|get alerts.enabled|battery.warn|battery.low|battery.crit|noisefloor|airtime|primary.missed|cooldown; get alerts; reports show*"
 
 // the settings, saved in REPORTS_FILE
 struct ReportSettings {
@@ -69,13 +67,17 @@ class Reports {
   FILESYSTEM* _fs;
   mesh::GroupChannel _channel;      // made from _s.key
   uint64_t _next_reply_millis;      // 'report' answered again from this uptime
+  uint64_t _reply_at;               // the held 'report' reply: sent at this uptime
+  uint32_t _reply_pushed;           // ms it has been pushed back by messages heard
+  bool _reply_pending;              // a 'report' reply is held
+  bool _reply_dropped;              // the last one was dropped (pushed too far)
   uint64_t _next_battery_alert[REPORTS_BATTERY_LEVELS];   // uptime each may repeat from
   uint64_t _next_airtime_alert, _next_noisefloor_alert, _next_primary_missed_alert;
   bool _battery_fired[REPORTS_BATTERY_LEVELS];   // sent, and the battery hasn't been back above the limit since
 
 public:
-  Reports(): _fs(nullptr), _next_reply_millis(0), _next_airtime_alert(0), _next_noisefloor_alert(0),
-             _next_primary_missed_alert(0) {
+  Reports(): _fs(nullptr), _next_reply_millis(0), _reply_at(0), _reply_pushed(0), _reply_pending(false),
+             _reply_dropped(false), _next_airtime_alert(0), _next_noisefloor_alert(0), _next_primary_missed_alert(0) {
     for (int lv = 0; lv < REPORTS_BATTERY_LEVELS; lv++) {
       _next_battery_alert[lv] = 0;
       _battery_fired[lv] = false;
@@ -117,29 +119,57 @@ public:
     return _s.enabled && hash[0] == _channel.hash[0];
   }
 
-  // From MyMesh::onGroupDataRecv(): true if this repeater should reply to the channel message ('data', 'len'
-  // bytes: timestamp, flags, then "<sender>: <msg>"): plain text 'report' or 'report <node_name>', sent in the
-  // region and relayed at most reports.hops.max times. 'delay_millis' is the reply delay; a 'report' reply starts the
-  // cooldown.
+  // From MyMesh::onGroupDataRecv(), every message on the channel ('data', 'len' bytes: timestamp, flags, then
+  // "<sender>: <msg>"). A request is plain text 'report' or 'report <name>'; it's answered if it was sent in the
+  // region, relayed at most reports.hops.max times, and is 'report' or 'report <node_name>':
+  //   'report <node_name>'  returns true: reply now, queued with 'delay_millis'
+  //   'report'              the reply is held (see isReplyDue()) and the cooldown starts; returns false
+  // Any other message (not a request) pushes a held reply back (noteMessage()). Returns false.
   bool acceptRequest(const mesh::Packet* packet, uint8_t type, const uint8_t* data, size_t len, RegionMap& regions,
                      const char* node_name, mesh::RNG* rng, uint64_t uptime_millis, uint32_t& delay_millis) {
-    if (type != PAYLOAD_TYPE_GRP_TXT || len <= 5 || (data[4] >> 2) != 0) return false;   // plain text only
-    if (packet->getPathHashCount() > _s.hops_max) return false;
+    bool text = type == PAYLOAD_TYPE_GRP_TXT && len > 5 && (data[4] >> 2) == 0;   // plain text
+    bool named, mine;
+    if (!text || !isRequest((const char *)&data[5], len - 5, node_name, named, mine)) {
+      noteMessage(uptime_millis);
+      return false;
+    }
+    if (!mine || packet->getPathHashCount() > _s.hops_max) return false;
     TransportKey scope;
     if (packet->getRouteType() != ROUTE_TYPE_TRANSPORT_FLOOD || !getScope(regions, scope)
         || packet->transport_codes[0] != scope.calcTransportCode(packet)) return false;   // not sent in the region
 
-    bool named;
-    if (!isRequest((const char *)&data[5], len - 5, node_name, named)) return false;
     if (named) {
       delay_millis = rng->nextInt(REPORTS_NAMED_DELAY_MIN, REPORTS_NAMED_DELAY_MAX);
       return true;
     }
-    if (uptime_millis < _next_reply_millis) return false;   // 'report' cooldown
+    if (uptime_millis < _next_reply_millis || _reply_pending) return false;   // 'report' cooldown
     _next_reply_millis = uptime_millis + (uint64_t)_s.cooldown_mins * 60000;
-    delay_millis = rng->nextInt(REPORTS_REPLY_DELAY_MIN, REPORTS_REPLY_DELAY_MAX);
+    _reply_at = uptime_millis + (uint64_t)FirewallTable::realHopCount(packet) * REPORTS_HOP_DELAY
+                + rng->nextInt(1000, REPORTS_HOP_DELAY + 1);
+    _reply_pushed = 0;
+    _reply_pending = true;
+    _reply_dropped = false;
+    return false;
+  }
+
+  // From MyMesh::loop(): true once the held 'report' reply is due (then it's no longer held: send it now). A reply
+  // held when reports are turned off is dropped.
+  bool isReplyDue(uint64_t uptime_millis) {
+    if (!_reply_pending) return false;
+    if (!_s.enabled) {
+      _reply_pending = false;
+      return false;
+    }
+    if (uptime_millis < _reply_at) return false;
+    _reply_pending = false;
     return true;
   }
+
+  // a 'report' reply is held (MyMesh::hasPendingWork())
+  bool isReplyPending() const { return _reply_pending; }
+
+  // alerts.enabled: alerts are sent
+  bool isAlertsEnabled() const { return _s.alerts_enabled != 0; }
 
   // The 'report' reply, 4 lines: firmware; uptime, battery (1 V or less: left out) and airtime (60m); noise floor
   // (60m), firewall drops (24h) and neighbours ('neighbours' < 0: left out); packets sent / received / with errors
@@ -289,7 +319,20 @@ public:
   void printAll(Print& out, uint64_t uptime_millis) const {
     printSettings(out);
     out.print("state:\n");
-    printWait(out, "report reply", _s.enabled, _next_reply_millis, uptime_millis);
+    if (_s.enabled && _reply_pending) {
+      char line[64];
+      sprintf(line, "report reply: pending, %lus left, pushed %lus\n",
+              (unsigned long)((_reply_at > uptime_millis ? _reply_at - uptime_millis : 0) / 1000),
+              (unsigned long)(_reply_pushed / 1000));
+      out.print(line);
+    } else if (_s.enabled && _reply_dropped && _next_reply_millis > uptime_millis) {
+      char line[64];
+      sprintf(line, "report reply: dropped (busy), cooldown, %lum left\n",
+              (unsigned long)minutesLeft(_next_reply_millis, uptime_millis));
+      out.print(line);
+    } else {
+      printWait(out, "report reply", _s.enabled, _next_reply_millis, uptime_millis);
+    }
     if (!_s.alerts_enabled) {
       out.print("alerts: off\n");
       return;
@@ -384,9 +427,23 @@ private:
     return mv > 0 && mv < limit_mv;
   }
 
-  // true if channel text ("<sender>: <msg>", 'len' chars, maybe not null-terminated) is 'report', or
-  // 'report <node_name>' (not case-sensitive, then 'named')
-  static bool isRequest(const char* t, size_t len, const char* node_name, bool& named) {
+  // A message heard on the channel that isn't a request: if the held reply is due in less than REPORTS_REPLY_GAP, it
+  // goes REPORTS_REPLY_GAP later, or is dropped if that would push it more than reports.hops.max x REPORTS_HOP_DELAY
+  // in all (the cooldown stays).
+  void noteMessage(uint64_t uptime_millis) {
+    if (!_reply_pending || _reply_at >= uptime_millis + REPORTS_REPLY_GAP) return;
+    if (_reply_pushed + REPORTS_REPLY_GAP > (uint32_t)_s.hops_max * REPORTS_HOP_DELAY) {
+      _reply_pending = false;
+      _reply_dropped = true;
+      return;
+    }
+    _reply_at += REPORTS_REPLY_GAP;
+    _reply_pushed += REPORTS_REPLY_GAP;
+  }
+
+  // true if channel text ("<sender>: <msg>", 'len' chars, maybe not null-terminated) is a request: 'report' or
+  // 'report <name>' (not case-sensitive). 'named': it names a repeater; 'mine': it's 'report' or 'report <node_name>'.
+  static bool isRequest(const char* t, size_t len, const char* node_name, bool& named, bool& mine) {
     size_t i = 0;
     while (i + 1 < len && t[i] != 0 && !(t[i] == ':' && t[i + 1] == ' ')) i++;
     if (i + 1 >= len || t[i] != ':') return false;   // no "<sender>: "
@@ -397,13 +454,14 @@ private:
     while (e > i && (t[e - 1] == ' ' || t[e - 1] == '\r' || t[e - 1] == '\n')) e--;
     if (e - i < 6 || strncasecmp(&t[i], "report", 6) != 0) return false;
     named = false;
-    if (e - i > 6) {   // "report <name>": this repeater's whole name
+    mine = true;
+    if (e - i > 6) {   // "report <name>": mine if it's this repeater's whole name
       if (t[i + 6] != ' ') return false;   // eg. "reports"
       size_t s = i + 6;
       while (s < e && t[s] == ' ') s++;
       size_t name_len = strlen(node_name);
-      if (e - s != name_len || strncasecmp(&t[s], node_name, name_len) != 0) return false;
       named = true;
+      mine = e - s == name_len && strncasecmp(&t[s], node_name, name_len) == 0;
     }
     return true;
   }
@@ -596,4 +654,3 @@ private:
   }
 };
 
-#endif   // !STM32_PLATFORM

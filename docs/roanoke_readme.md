@@ -4,13 +4,14 @@ This is a build of [MeshCore](https://github.com/meshcore-dev/MeshCore) for the 
 
 ## What's different from stock MeshCore
 
-- **Pre-configured for our area:** the US/Canada LoRa preset (910.525 MHz, BW 62.5, SF 7, CR 5), and our regions: `us`, `us-south`, `us-east`, `us-southeast`, `us-va` and `us-va-sw`. The regions are added at boot-up whenever none are already installed.  The local region is not installed by default, it can be added manually if necessary.
-- **Packet firewall:** a very basic firewall similar to iptables, with defaults configured to optimize communications for messaging, and reduce overhead packets. Manage it with `fw`, `routepol` and `hoppol`. See [docs/firewall_rules.md](firewall_rules.md).
+- **Pre-configured for our area:** the US/Canada LoRa preset (910.525 MHz, BW 62.5, SF 7, CR 5), and our regions: `us`, `us-south`, `us-east`, `us-southeast`, `us-va` and `us-va-sw`. The regions are added at boot-up whenever none are already installed.  The local region is not installed by default, it can be added manually if necessary. `region clear` removes every region except `*` (and clears the home and default regions); it isn't saved until `region save`, and if the list is left empty the default regions are added again at the next boot.
+- **Packet firewall:** a very basic firewall similar to iptables, with defaults configured to optimize communications for messaging, and reduce overhead packets. Manage it with `fw`, `routepol`, `hoppol` and `chanpol`. See [docs/firewall_rules.md](firewall_rules.md).
 - **Stats history:** airtime, noise floor, packets/bytes counters, firewall drops, send queue, busy-channel waits and more, every 5 minutes for the last 24 hours. Use `stats`. See [docs/stats_history.md](stats_history.md).
 - **Reports and alerts:** the repeater answers `report` and `report <name>` requests on the `#repeaters` channel *(disabled by default)*, and posts alerts there for a low battery (warn, low and critical levels), high airtime, a rising noise floor and a primary missing relays (repeater backup mode) (on by default), scoped to a region. Configure it with `set` / `get` `reports.*` and `alerts.*`. See [docs/reports.md](reports.md).
 - **Repeater backup mode:** Backup mode is a repeater mode used to enhance the reception of another repeater, or take over if that repeater stops working. See [docs/backup_repeater.md](backup_repeater.md). *(disabled by default)*
+- **Emergency comms:** `emcom <1-8> <hours>` switches on firewall rules and channel policy entries marked `em:N` for up to 72 hours, with alerts on #repeaters when it starts and ends. See [docs/emergency_comms.md](emergency_comms.md).
 - **CPU burn-in:** `burn <seconds> [<pct>]` keeps the CPU busy for up to 60 minutes, without transmitting, to measure how much more current it draws from the battery. See [docs/burn_in.md](burn_in.md).
-- **Serial console:** backspace works properly with terminal apps such as putty. `cmds` lists the commands this build adds (it works remotely too), and `config show` prints the whole setup as commands to paste into another repeater.
+- **Serial console:** backspace works properly with terminal apps such as putty. `help` lists the commands this build adds that work remotely too, and `config show` prints the whole setup as commands to paste into another repeater.
 
 ## Getting started with the RoanokeMesh build
 

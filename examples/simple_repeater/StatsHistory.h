@@ -6,8 +6,8 @@
 #include <math.h>
 
 // Repeater stats history, RAM only (starts empty at every boot): one reading per 5-minute slot, for the last
-// 24 hours. Every stat shares the slots. Not built for STM32 (STM32WL: 64 KB RAM).
-//   packets:    decoded packets received and packets sent, and their bytes on air.
+// 24 hours. Every stat shares the slots.
+//   packets:    decoded packets received and packets sent.
 //   airtime:    RX and TX airtime utilisation, a whole percent (rounded to nearest). Taken from the Dispatcher's
 //               running airtime totals (ms): RX is estimated from packets that decoded, so it's a lower bound on how
 //               busy the channel is, TX is measured.
@@ -46,17 +46,13 @@
 
 #define STATS_HISTORY_REPLY_SIZE                160    // CLI reply buffer, the end NUL included
 
-// 'cmds stats' (one reply): * = serial console only
-#define STATS_HISTORY_HELP  "stats [all|<min>|+<min>]|csv*"
-
-#if !defined(STM32_PLATFORM)
+// 'help stats' (one reply): the commands that work over LoRa
+#define STATS_HISTORY_HELP  "stats [all|<min>|+<min>]"
 
 // One 5-minute slot of history. Fields largest first, so there's no padding.
 struct StatsHistorySlot {
   uint16_t rx_packets;          // decoded packets received
   uint16_t tx_packets;          // packets sent
-  uint16_t rx_bytes;            // their bytes on air
-  uint16_t tx_bytes;
   uint16_t fw_drops;            // packets the firewall dropped
   uint16_t rx_errors;           // packets heard but not readable
   uint16_t flood_dups;          // floods heard again
@@ -72,7 +68,7 @@ struct StatsHistorySlot {
   uint8_t  send_queue_peak;     // most packets waiting to be sent
   uint8_t  looped;              // packets dropped by loop detection
 };
-static_assert(sizeof(StatsHistorySlot) == 32, "stats history slot must stay 32 bytes (31 + 1 padding)");
+static_assert(sizeof(StatsHistorySlot) == 28, "stats history slot must stay 28 bytes (27 + 1 padding)");
 
 // Running totals from the Dispatcher, radio and packet tables, read when each slot ends (MyMesh::loop())
 struct StatsHistoryRunningTotals {
@@ -92,7 +88,6 @@ class StatsHistory {
   // the slot being measured
   StatsHistoryRunningTotals _at_start;                  // the running totals when it started
   uint32_t _rx_packets_now, _tx_packets_now;            // its packets so far
-  uint32_t _rx_bytes_now, _tx_bytes_now;                // and their bytes
   uint32_t _fw_drops_now;                               // its firewall drops so far
   uint8_t _send_queue_peak_now;                         // its send queue peak so far
   uint32_t _tx_deferred_now, _tx_forced_now;            // its tx waits so far
@@ -110,7 +105,7 @@ class StatsHistory {
 
 public:
   StatsHistory(): _slots(), _newest(STATS_HISTORY_SLOTS - 1), _count(0), _next_slot_millis(0), _at_start(),
-                  _rx_packets_now(0), _tx_packets_now(0), _rx_bytes_now(0), _tx_bytes_now(0), _fw_drops_now(0),
+                  _rx_packets_now(0), _tx_packets_now(0), _fw_drops_now(0),
                   _send_queue_peak_now(0), _tx_deferred_now(0), _tx_forced_now(0), _tx_budget_holds_now(0),
                   _tx_budget_held(false), _looped_now(0), _backup_pkts_skipped_now(0),
                   _backup_pkts_sent_now(0), _noisefloor_sample_count(0),
@@ -134,9 +129,7 @@ public:
     // packets: the slot's counts
     slot.rx_packets = capped(_rx_packets_now, STATS_HISTORY_COUNT_MAX);
     slot.tx_packets = capped(_tx_packets_now, STATS_HISTORY_COUNT_MAX);
-    slot.rx_bytes = capped(_rx_bytes_now, STATS_HISTORY_COUNT_MAX);
-    slot.tx_bytes = capped(_tx_bytes_now, STATS_HISTORY_COUNT_MAX);
-    _rx_packets_now = _tx_packets_now = _rx_bytes_now = _tx_bytes_now = 0;
+    _rx_packets_now = _tx_packets_now = 0;
 
     // airtime: the totals' growth over the slot (unsigned subtraction: right even if a total wraps)
     slot.airtime_rx_percent = slotPercent(totals.airtime_rx_ms - _at_start.airtime_rx_ms);
@@ -175,18 +168,16 @@ public:
     return true;
   }
 
-  // From MyMesh::logRx() / logTx(): counts a decoded packet received / a packet sent, 'bytes' long, in the slot
-  // being measured (from the first slot on)
-  void countRx(int bytes) {
+  // From MyMesh::logRx() / logTx(): counts a decoded packet received / a packet sent, in the slot being measured
+  // (from the first slot on)
+  void countRx() {
     if (_next_slot_millis == 0) return;
     _rx_packets_now++;
-    _rx_bytes_now += bytes;
   }
-  void countTx(int bytes) {
+  void countTx() {
     _tx_budget_held = false;   // a send got through: the next budget hold is a new one
     if (_next_slot_millis == 0) return;
     _tx_packets_now++;
-    _tx_bytes_now += bytes;
   }
 
   // From MyMesh::allowPacketForward(): counts a packet the firewall dropped
@@ -279,7 +270,7 @@ public:
   }
 
   // CLI 'stats': airtime and noise floor for the last 5 min / 15 min / 60 min / 24 h (averages of the slots there
-  // are), the packets and bytes in and out and the firewall drops over 24 h (totals), and how far back the history
+  // are), the packets in and out and the firewall drops over 24 h (totals), and how far back the history
   // goes (last, so it's what gets cut off if the reply would go over STATS_HISTORY_REPLY_SIZE).
   void formatSummary(char* reply) const {
     if (noStatsYet(reply)) return;
@@ -294,9 +285,9 @@ public:
     formatSummaryValues(air_tx, t, SUMMARY_AIRTIME_TX);
     formatSummaryValues(nf, t, SUMMARY_NOISEFLOOR);
     snprintf(reply, STATS_HISTORY_REPLY_SIZE,
-             "air_rx: %s\nair_tx: %s\nnf: %s\nin_24hr: %lup/%lub\nout_24hr: %lup/%lub\nfw_24hr: %lu\nhist: %dm",
-             air_rx, air_tx, nf, (unsigned long)t[3].rx_packets, (unsigned long)t[3].rx_bytes,
-             (unsigned long)t[3].tx_packets, (unsigned long)t[3].tx_bytes, (unsigned long)t[3].fw_drops, _count * 5);
+             "air_rx: %s\nair_tx: %s\nnf: %s\nin_24hr: %lup\nout_24hr: %lup\nfw_24hr: %lu\nhist: %dm",
+             air_rx, air_tx, nf, (unsigned long)t[3].rx_packets, (unsigned long)t[3].tx_packets,
+             (unsigned long)t[3].fw_drops, _count * 5);
   }
 
   // CLI 'stats <minutes>': every stat of the one slot that ended 'minutes_ago' ago (a multiple of 5: 5 = the
@@ -326,7 +317,7 @@ public:
   // line. min_ago: minutes ago the slot ended (5 = the newest). Noise floor / battery are empty if the slot had no
   // reading.
   void printCsv(Print& out) const {
-    out.print("min_ago,rx_pkts,rx_bytes,tx_pkts,tx_bytes,air_rx_pct,air_tx_pct,nf_dbm,bat_mv,fw_drops,rx_errors,"
+    out.print("min_ago,rx_pkts,tx_pkts,air_rx_pct,air_tx_pct,nf_dbm,bat_mv,fw_drops,rx_errors,"
               "flood_dups,send_queue,tx_deferred,tx_forced,tx_holds,looped,backup_skipped,backup_sent\n");
     char line[128];
     for (int age = _count - 1; age >= 0; age--) {
@@ -334,8 +325,8 @@ public:
       char nf[8] = "", bat[8] = "";
       if (s->noisefloor_dbm != STATS_HISTORY_NOISEFLOOR_NONE) sprintf(nf, "%d", s->noisefloor_dbm);
       if (s->battery_mv > 0) sprintf(bat, "%u", (unsigned)s->battery_mv);
-      snprintf(line, sizeof(line), "%d,%u,%u,%u,%u,%u,%u,%s,%s,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u\n", (age + 1) * 5,
-               (unsigned)s->rx_packets, (unsigned)s->rx_bytes, (unsigned)s->tx_packets, (unsigned)s->tx_bytes,
+      snprintf(line, sizeof(line), "%d,%u,%u,%u,%u,%s,%s,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u\n", (age + 1) * 5,
+               (unsigned)s->rx_packets, (unsigned)s->tx_packets,
                (unsigned)s->airtime_rx_percent, (unsigned)s->airtime_tx_percent, nf, bat, (unsigned)s->fw_drops,
                (unsigned)s->rx_errors, (unsigned)s->flood_dups, (unsigned)s->send_queue_peak,
                (unsigned)s->tx_deferred, (unsigned)s->tx_forced, (unsigned)s->tx_budget_holds, (unsigned)s->looped,
@@ -354,7 +345,7 @@ public:
   // a group of slots added up (sumNewest())
   struct StatsHistoryTotals {
     int slots;                                             // slots added up
-    uint32_t rx_packets, tx_packets, rx_bytes, tx_bytes;
+    uint32_t rx_packets, tx_packets;
     uint32_t airtime_rx_sum, airtime_tx_sum;               // percentages added up
     int32_t noisefloor_sum;                                // readings added up
     int noisefloor_slots;                                  // slots with a reading
@@ -389,8 +380,6 @@ private:
       t.slots++;
       t.rx_packets += s->rx_packets;
       t.tx_packets += s->tx_packets;
-      t.rx_bytes += s->rx_bytes;
-      t.tx_bytes += s->tx_bytes;
       t.airtime_rx_sum += s->airtime_rx_percent;
       t.airtime_tx_sum += s->airtime_tx_percent;
       if (s->noisefloor_dbm != STATS_HISTORY_NOISEFLOOR_NONE) {
@@ -438,10 +427,10 @@ private:
     formatNoisefloor(nf, t);
     formatBattery(bat, t);
     snprintf(reply, STATS_HISTORY_REPLY_SIZE,
-             "rx: %lup/%lub\ntx: %lup/%lub\narr/art: %d%%/%d%%\nnf: %s\nbat: %s\nfw/err/dup: %lu/%lu/%lu\nsq: %d"
+             "rx: %lup\ntx: %lup\narr/art: %d%%/%d%%\nnf: %s\nbat: %s\nfw/err/dup: %lu/%lu/%lu\nsq: %d"
              "\ndfr/frc/hld: %lu/%lu/%lu\nlp: %lu\nskp/snt: %lu/%lu",
-             (unsigned long)t.rx_packets, (unsigned long)t.rx_bytes, (unsigned long)t.tx_packets,
-             (unsigned long)t.tx_bytes, average(t.airtime_rx_sum, t.slots), average(t.airtime_tx_sum, t.slots), nf, bat,
+             (unsigned long)t.rx_packets, (unsigned long)t.tx_packets, average(t.airtime_rx_sum, t.slots),
+             average(t.airtime_tx_sum, t.slots), nf, bat,
              (unsigned long)t.fw_drops, (unsigned long)t.rx_errors, (unsigned long)t.flood_dups, t.send_queue_peak,
              (unsigned long)t.tx_deferred, (unsigned long)t.tx_forced, (unsigned long)t.tx_budget_holds,
              (unsigned long)t.looped, (unsigned long)t.backup_pkts_skipped,
@@ -512,4 +501,3 @@ private:
   }
 };
 
-#endif   // !STM32_PLATFORM

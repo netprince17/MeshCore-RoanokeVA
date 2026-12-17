@@ -1,6 +1,6 @@
 # Repeater Stats History
 
-The repeater keeps a history of its radio stats: one reading per 5-minute slot, for the last 24 hours (288 slots). It's in RAM only, so it starts empty at every boot, and the first slot is filled 5 minutes after boot. It isn't built for STM32 boards (STM32WL, 64 KB RAM).
+The repeater keeps a history of its radio stats: one reading per 5-minute slot, for the last 24 hours (288 slots). It's in RAM only, so it starts empty at every boot, and the first slot is filled 5 minutes after boot.
 
 ## What's recorded
 
@@ -8,8 +8,8 @@ Per slot:
 
 | Stat | |
 |---|---|
-| packets / bytes received | decoded packets only (as RX airtime), bytes as on air |
-| packets / bytes sent | every packet sent (forwarded or our own), bytes as on air |
+| packets received | decoded packets only (as RX airtime) |
+| packets sent | every packet sent (forwarded or our own) |
 | RX / TX airtime | whole percent of the slot, rounded to nearest. TX is measured; RX is estimated from decoded packets, so it's a lower bound on how busy the channel is |
 | noise floor | median of the slot's RSSI readings (one every 5 s while the radio is listening), dBm. Packets are short, so it follows the background noise. It shifts if the RX gain or frequency changes |
 | battery | median of the slot's battery readings (one every 30 s while the radio is listening, so not during a send, when the battery sags). None if the board can't measure it |
@@ -30,14 +30,14 @@ Counts top out at 65535 per slot (255 for looped and the send queue).
 
 Works on the serial console and remotely; every reply fits one message. Only completed slots are available, and the newest slot is always the first 5 minutes.
 
-**`stats`**: display a summary. Airtime and noise floor for the last 5 min / 15 min / 60 min / 24 h (each the average of those slots, or of the slots there are so far; `-` if no slot had a noise reading), and the 24 h totals of packets / bytes in and out and firewall drops:
+**`stats`**: display a summary. Airtime and noise floor for the last 5 min / 15 min / 60 min / 24 h (each the average of those slots, or of the slots there are so far; `-` if no slot had a noise reading), and the 24 h totals of packets in and out and firewall drops:
 
 ```
 air_rx: 3%/2%/2%/1%
 air_tx: 1%/1%/1%/1%
 nf: -112/-111/-112/-113
-in_24hr: 4521p/312040b
-out_24hr: 2210p/158900b
+in_24hr: 4521p
+out_24hr: 2210p
 fw_24hr: 37
 hist: 125m
 ```
@@ -50,11 +50,11 @@ hist: 125m
 
 **`stats all`**: the same, over every slot there is (as much as the summary's `hist` line says; the same as `stats +1440`).
 
-**`stats csv`** (serial console only): every slot as CSV, oldest first, for a spreadsheet: a header line, then one line per slot. `min_ago` is how many minutes ago the slot ended (5 = the newest, as `stats <minutes>`); `nf_dbm` and `bat_mv` are empty if the slot had no reading. Columns: `min_ago, rx_pkts, rx_bytes, tx_pkts, tx_bytes, air_rx_pct, air_tx_pct, nf_dbm, bat_mv, fw_drops, rx_errors, flood_dups, send_queue, tx_deferred, tx_forced, tx_holds, looped, backup_skipped, backup_sent`.
+**`stats csv`** (serial console only): every slot as CSV, oldest first, for a spreadsheet: a header line, then one line per slot. `min_ago` is how many minutes ago the slot ended (5 = the newest, as `stats <minutes>`); `nf_dbm` and `bat_mv` are empty if the slot had no reading. Columns: `min_ago, rx_pkts, tx_pkts, air_rx_pct, air_tx_pct, nf_dbm, bat_mv, fw_drops, rx_errors, flood_dups, send_queue, tx_deferred, tx_forced, tx_holds, looped, backup_skipped, backup_sent`.
 
 ```
-rx: 210p/14560b
-tx: 98p/6720b
+rx: 210p
+tx: 98p
 arr/art: 2%/1%
 nf: -112
 bat: 4.05V
@@ -69,7 +69,7 @@ Replies are cut off at 160 characters; only extreme 24 h totals could reach that
 
 | Line | Stat |
 |---|---|
-| `rx` / `tx` | packets / bytes received / sent |
+| `rx` / `tx` | packets received / sent |
 | `arr` / `art` | RX / TX airtime % |
 | `nf` | noise floor, dBm (`-` if no reading) |
 | `bat` | battery, the average of the slots' medians (`-` if no reading) |

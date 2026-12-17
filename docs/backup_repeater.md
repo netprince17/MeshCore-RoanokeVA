@@ -41,7 +41,7 @@ Held relays wait in the packet pool shared with received packets (32), so while 
 | `primary save` | `OK - saved` | saves the hold-off and the slots to `/primary_v1`, loaded at boot |
 | `primary unsave` | `OK - saved settings removed, off at boot` | removes the saved settings; the current ones stay until a reboot |
 | `primary reload` | `OK - saved settings loaded` | goes back to the saved settings |
-| `primary clearall` | `OK - all slots cleared, not saved` | empties every slot (the hold-off stays; with no slots it's off) |
+| `primary clear` | `OK - all slots cleared, not saved` | empties every slot (the hold-off stays; with no slots it's off) |
 | `primary show<p>` | see below | page `<p>` (1-3) of 6 slots: relays skipped since boot per primary, for the slots in use |
 | `primary show` | see below | every slot in use, serial console only |
 
@@ -76,7 +76,7 @@ skp/snt: 16/2
 
 ## Stats
 
-The [stats history](stats_history.md) counts, per 5-minute slot, the relays skipped and the relays sent because no primary was heard relaying them (`skp/snt` in `stats <n>` / `stats +<n>`). On STM32 boards there's no stats history, so only the per-primary counts are kept.
+The [stats history](stats_history.md) counts, per 5-minute slot, the relays skipped and the relays sent because no primary was heard relaying them (`skp/snt` in `stats <n>` / `stats +<n>`).
 
 The [alerts](reports.md) include `alerts.primary.missed` (default 24): while this mode is on, an alert when at least that many relays a slot are sent because no primary relayed them, 2 slots in a row, eg. `ALERT primary missed 41 relays (5m), skipped 3`.
 

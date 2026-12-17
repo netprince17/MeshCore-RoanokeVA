@@ -1,6 +1,6 @@
 # Repeater Reports and Alerts
 
-The repeater can answer `report` requests and post alerts on a channel, by default the `#repeaters` hashtag channel. Everything it sends and answers is scoped to one region. Replies are off by default (`set reports.enabled 1` turns them on); alerts are on by default (`set alerts.enabled 0` turns them off). The channel, region and hop settings apply to both. It needs the [stats history](stats_history.md), so it isn't built for STM32 boards.
+The repeater can answer `report` requests and post alerts on a channel, by default the `#repeaters` hashtag channel. Everything it sends and answers is scoped to one region. Replies are off by default (`set reports.enabled 1` turns them on); alerts are on by default (`set alerts.enabled 0` turns them off). The channel, region and hop settings apply to both. It uses the [stats history](stats_history.md).
 
 ## Reports
 
@@ -8,8 +8,19 @@ Send one of these on the channel, scoped to the region:
 
 | Message | Who replies | Delay | Cooldown |
 |---|---|---|---|
-| `report` | every repeater with reports on | random 1-30 s | `reports.cooldown` |
+| `report` | every repeater with reports on | random 1-8 s, plus 8 s per hop the request travelled | `reports.cooldown` |
 | `report <name>` | only the repeater with that name (not case-sensitive) | 1-3 s | none |
+
+The `report` delay depends on how far the request came, so closer repeaters answer first:
+
+| Request heard | Reply after |
+|---|---|
+| direct | 1-8 s |
+| 1 hop | 9-16 s |
+| 2 hops | 17-24 s |
+| 3 hops | 25-32 s |
+
+While a `report` reply waits, the repeater listens to the channel. Any other message heard on it (a reply from another repeater, an alert, a chat message) less than 3 s before the reply is due pushes the reply 3 s later, so it doesn't land on that message or on its relays. The pushes can add up to `reports.hops.max` x 8 s in all (24 s by default); a push past that drops the reply, and the cooldown still runs. The reply is built when it's sent, so its readings are current. Turning reports off drops a waiting reply. `report <name>` isn't held or pushed.
 
 Only requests sent in `reports.channel.region`, and relayed at most `reports.hops.max` times, are answered. The reply comes from the repeater (its name is the sender), eg.:
 
@@ -48,6 +59,8 @@ While alerts are on (`alerts.enabled`), the repeater posts an alert when a readi
 
 Battery warn and low also re-arm. Once one has been sent, it isn't sent again until the battery has been back above its limit for 2 slots in a row (and its cooldown is over), so one discharge sends each at most once. Battery crit doesn't wait to re-arm: while the battery stays below its limit it repeats every `alerts.cooldown`, with the current voltage, until the battery is charged or the repeater shuts down. Each level has its own cooldown, so a battery getting worse isn't held back by the alert before it. When several levels are reached at once, only the worst is sent, and the levels below it count as sent. Set the limits in order, crit below low below warn. Changing a limit re-arms that level.
 
+[Emergency comms](emergency_comms.md) also posts alerts while `alerts.enabled` is on: `ALERT emcom 2 started, 24h`, `ALERT emcom 2 -> 3, 12h` and `ALERT emcom ended (expired)` / `(by command)`. These come from an admin's `emcom` command (or its timer), so they are sent at once: they aren't held back in the first 15 minutes after boot, and `alerts.cooldown` doesn't apply.
+
 ## How replies and alerts are sent
 
 They go out like a channel message from a companion: through the repeater's normal send queue, so the usual send checks apply (listen before transmit, the duty cycle), scoped to `reports.channel.region`.
@@ -58,7 +71,7 @@ To cap how far they're relayed, the path is pre-filled with dummy `000000` 3-byt
 
 `set <setting> <value>` and `get <setting>`, saved straight away. `get reports` and `get alerts` list them all.
 
-`reports show` (serial console only) lists every setting as a `set` command, to paste back, then `state:` and one line per reply / alert: `off`, `ready`, or `cooldown, <n>m left` (one was sent and it won't repeat until then). A battery alert that was sent shows `sent, re-arms above <limit>V`, and its cooldown if one is left. In the first 15 minutes after boot it says `alerts: start in <n>m` instead.
+`reports show` (serial console only) lists every setting as a `set` command, to paste back, then `state:` and one line per reply / alert: `off`, `ready`, or `cooldown, <n>m left` (one was sent and it won't repeat until then). The report reply also shows `pending, <n>s left, pushed <n>s` while a reply waits, and `dropped (busy), cooldown, <n>m left` after one was dropped. A battery alert that was sent shows `sent, re-arms above <limit>V`, and its cooldown if one is left. In the first 15 minutes after boot it says `alerts: start in <n>m` instead.
 
 | Setting | Default | Values |
 |---|---|---|

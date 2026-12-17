@@ -22,8 +22,8 @@
 
 // CLI (handleCommand())
 #define ROUTE_POLICY_PAGE_SLOTS      6    // slots per 'routepol show<p>' page (as FIREWALL_PAGE_SLOTS)
-// 'cmds routepol' (one reply), as FIREWALL_HELP
-#define ROUTE_POLICY_HELP  "routepol [<n> [-] [nm:|rh:|ps:]]|show[p]|counts*|clear|setdefault|save|reload|unsave"
+// 'help routepol' (one reply), as FIREWALL_HELP
+#define ROUTE_POLICY_HELP  "routepol [<n> [-] [k:v|k]]|show<p>|clear|setdefault|save|reload|unsave"
 #define ROUTE_POLICY_COMMAND_MAX     160  // longest 'routepol' command
 
 #define ROUTE_POLICY_FILE  "/route_pol_v1"   // saved routes: one "<n> - <config>" line per route (a new format: _v2)

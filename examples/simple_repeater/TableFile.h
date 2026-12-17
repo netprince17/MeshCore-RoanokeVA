@@ -5,7 +5,7 @@
 
 // Opens 'filename' for writing, replacing any existing file (the same as RegionMap's openWrite()).
 inline File tableFileOpenWrite(FILESYSTEM* fs, const char* filename) {
-  #if defined(NRF52_PLATFORM) || defined(STM32_PLATFORM)
+  #if defined(NRF52_PLATFORM)
     fs->remove(filename);
     return fs->open(filename, FILE_O_WRITE);
   #elif defined(RP2040_PLATFORM)

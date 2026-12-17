@@ -17,16 +17,12 @@
 
 #define BURN_SLICE_US     10000    // one slice: busy for 'pct' percent of it
 #define BURN_MAX_SECS     3600     // a run lasts 60 minutes at most
-#if defined(STM32_PLATFORM)
-  #define BURN_BUF_WORDS  64       // the work buffer: 256 bytes (STM32WL has 64 KB RAM)
-#else
-  #define BURN_BUF_WORDS  256      // the work buffer: 1 KB
-#endif
+#define BURN_BUF_WORDS    256      // the work buffer: 1 KB
 #define BURN_HASH_WORDS   64       // bytes hashed per chunk / 4, so a chunk is short (about 0.1 ms on nRF52)
 
 #define BURN_USAGE  "use: burn [<1-3600 seconds> [<1-100 %>]|stop]"
-// 'cmds burn' (one reply), as FIREWALL_HELP
-#define BURN_HELP   "burn [<seconds> [<1-100 %>]]|stop; busy CPU, no transmitting; plain burn: status"
+// 'help burn' (one reply), as FIREWALL_HELP
+#define BURN_HELP   "burn [<seconds> [<1-100 %>]]|stop"
 
 class BurnIn {
   uint32_t _buf[BURN_BUF_WORDS];   // the work buffer

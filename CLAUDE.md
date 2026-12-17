@@ -11,33 +11,45 @@ our work is in the repeater firmware, `examples/simple_repeater/`.
 
 ## Build
 - Verify changes with `pio run -e Heltec_v3_repeater` (ESP32-S3; if `pio` isn't on PATH,
-  `py -3.14 -m platformio run -e Heltec_v3_repeater`). The nRF52 and STM32 builds are
-  blocked on this PC. Ignore the `liblto_plugin-0.dll` warnings.
-- Code must still compile for STM32: StatsHistory and Reports are left out there with
-  `#if !defined(STM32_PLATFORM)` (STM32WL has 64 KB RAM).
+  `py -3.14 -m platformio run -e Heltec_v3_repeater`). The nRF52 builds are blocked on this PC.
+  Ignore the `liblto_plugin-0.dll` warnings.
+- STM32 isn't supported: our repeater code needs more RAM than STM32WL (64 KB) has, and has no STM32 guards.
+  build.sh (`get_repeater_envs()`) and pr-build-check.yml leave the STM32 repeater envs out.
 
 ## Repeater additions
 - FirewallTable.h: rules for flood-routed packets. It runs last in MyMesh::allowPacketForward(), and
   then the backup-mode check runs. Lookup tables: RoutePolicy.h (`routepol`), HopPolicy.h (`hoppol`),
-  SenderTracking / PacketTracking / ChannelTracking (`tl:sendtrk` / `pkttrk` / `chantrk`).
-  TableCli.h and TableFile.h are the shared CLI and file helpers.
+  ChannelPolicy.h (`chanpol`), SenderTracking / PacketTracking / ChannelTracking (`tl:sendtrk` / `pkttrk` /
+  `chantrk`). TableCli.h and TableFile.h are the shared CLI and file helpers, TableLookup.h the lookup result
+  (match / no match / not handled, for `!tl:`); ChannelKey.h has the channel
+  secret, hash and MAC helpers shared by fw `ch:` and `chanpol`.
 - StatsHistory.h: 5-minute slots for 24 hours, RAM only (`stats`).
 - Reports.h: `report` replies and alerts on the #repeaters channel (`reports.*`, `alerts.*`).
 - PrimaryRepeater.h: backup mode (`primary`).
+- EmergencyComms.h: emergency level 0-8 for up to 72 hours, RAM only (`emcom`). Rules and chanpol entries with
+  `em:N` take part from level N up, `!em:N` below it; start / change / end alerts go out through Reports.
 - BurnIn.h: CPU burn-in for battery tests, no transmitting (`burn`).
+- DirectRetry.h: checks the next hop relays our direct-routed packets, optional resends (`direct`).
+- NeighborTracking.h: packets heard per last hop (first hash byte), SNR / RSSI average, RAM only, and
+  optional round-robin pings (a 1-hop TRACE) for the neighbor's SNR of us (`nbr`), and `ping <hash>` for one neighbor now.
 - Each module saves its own file and falls back to built-in defaults (eg. FIREWALL_DEFAULT_RULES).
 - Output too long for one reply is serial console only: `<table> show` / `counts`, `fw senders`,
-  `stats csv`, `reports show`, `config show`. MyMesh checks with isSerialConsole() and the module prints
+  `stats csv`, `reports show`, `config show`, `nbr show`. MyMesh checks with isSerialConsole() and the module prints
   with a `print...(Print&)` function; remotely it replies an error naming the paged command (`show<p>`).
-- `cmds` lists our commands, one reply per group: each module has a `*_HELP` line next to its CLI code
-  (static_assert in MyMesh.cpp: at most 159 characters). Update it when a command changes.
-- Docs: docs/firewall_rules.md, stats_history.md, reports.md, backup_repeater.md, burn_in.md.
+- `help` lists our commands that work over LoRa, and `help <cmd>` gives one command's syntax only (no settings,
+  no serial-only commands, no descriptions: those are in the docs). Pages are written `show<p>`; a second line
+  lists the commands that clear collected data (`fw senders|log|cpu clear`). Each module has a `*_HELP` line next
+  to its CLI code (static_assert in MyMesh.cpp: at most 159 characters). Update it when a command changes.
+- Docs: docs/firewall_rules.md, stats_history.md, reports.md, backup_repeater.md, burn_in.md, direct_retry.md,
+  neighbor_tracking.md, emergency_comms.md.
 
 ## Changes to stock MeshCore (keep these minimal)
 - Dispatcher: the logTxDeferred / logTxForced / logTxBudgetHold hooks.
 - CommonCLI: the `firewall_enabled` pref (`fw_en`) and `set/get fw.enabled`.
-- MyMesh: wiring, the new commands, DEFAULT_REGION_DEF regions at boot, changed default settings.
-- main.cpp: serial backspace. platformio.ini: US preset. build.sh: `|| return 0`.
+- MyMesh: wiring, the new commands, `region clear` (stock has only `region remove`), DEFAULT_REGION_DEF
+  regions at boot, changed default settings.
+- main.cpp: serial backspace. platformio.ini: US preset. build.sh: `|| return 0`, no STM32 repeaters.
+  pr-build-check.yml: no STM32 repeaters.
 - New code goes in our own headers. Touch upstream files only to hook it up.
 
 ## Conventions

@@ -4,10 +4,11 @@
 #include <stdio.h>
 #include "RoutePolicy.h"
 #include "HopPolicy.h"
+#include "ChannelPolicy.h"
 
 // The most recent packets the firewall dropped (FirewallTable::isPacketAllowedForward()), newest first: which rule
 // dropped each one, its payload type, hop count, and the key its rule's table used. A ring buffer: the newest entry
-// replaces the oldest. RAM only, left out on STM32 (FirewallTable: FIREWALL_LOG_ENABLED). Shown by 'fw log'.
+// replaces the oldest. RAM only. Shown by 'fw log'.
 
 #define FIREWALL_LOG_SIZE          128    // entries kept (12 bytes each, 1.5 KB; at most 255: uint8_t indexes)
 #define FIREWALL_LOG_PAGE_ENTRIES  5      // entries per 'fw log<p>' page (the longest 5 fit one reply)
@@ -22,6 +23,7 @@
                                           // txt, path: source hash << 24, then the first repeater's hash (1-3 bytes)
 #define FIREWALL_LOG_TABLE_CHANTRK   4    // key: channel hash
 #define FIREWALL_LOG_TABLE_PKTTRK    5    // key: ls slot
+#define FIREWALL_LOG_TABLE_CHANPOL   6    // key: channel policy slot
 
 // One dropped packet, 12 bytes
 struct FirewallLogEntry {
@@ -108,9 +110,11 @@ public:
   }
 
   // Writes entry 'e's key: 'labelled' for 'fw log' ("pre a1b2c3d4", "src 3a via 9e", "ch 5e", "ls 0",
-  // "route 2 (north)", "hop req"), else the bare value for pages ("a1b2c3d4", "3a/9e", "5e", "0", "2", "req").
+  // "route 2 (north)", "hop req", "chan 3 (#wardriving)"), else the bare value for pages ("a1b2c3d4", "3a/9e",
+  // "5e", "0", "2", "req", "3").
   // Nothing without a table. Returns the length.
-  static int formatKey(const FirewallLogEntry* e, bool labelled, const RoutePolicy& routes, char* dest) {
+  static int formatKey(const FirewallLogEntry* e, bool labelled, const RoutePolicy& routes,
+                       const ChannelPolicy& channels, char* dest) {
     dest[0] = 0;
     switch (e->table) {
       case FIREWALL_LOG_TABLE_SENDTRK:
@@ -134,6 +138,12 @@ public:
         const RoutePolicyEntry* r = routes.getEntry((int)e->key);
         if (r != nullptr && r->name[0] != 0) return sprintf(dest, "route %lu (%s)", (unsigned long)e->key, r->name);
         return sprintf(dest, "route %lu", (unsigned long)e->key);
+      }
+      case FIREWALL_LOG_TABLE_CHANPOL: {
+        if (!labelled) return sprintf(dest, "%lu", (unsigned long)e->key);
+        const ChannelPolicyEntry* c = channels.getEntry((int)e->key);
+        if (c != nullptr) return sprintf(dest, "chan %lu (%s)", (unsigned long)e->key, c->name);
+        return sprintf(dest, "chan %lu", (unsigned long)e->key);
       }
       case FIREWALL_LOG_TABLE_HOPPOL: {
         const HopPolicyEntry* h = HopPolicy::getEntry((int)e->key);

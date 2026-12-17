@@ -114,6 +114,24 @@ for section, options in data:
 "
 }
 
+# repeater envs to build: every *_repeater env except the STM32 ones (the RoanokeMesh repeater needs more RAM than
+# STM32WL has, and its code no longer builds for STM32)
+get_repeater_envs() {
+  local stm32=" $(printf '%s' "$PIO_CONFIG_JSON" | python3 -c "
+import sys, json
+for section, options in json.load(sys.stdin):
+    if section.startswith('env:'):
+        for key, value in options:
+            if key == 'build_flags' and any('STM32_PLATFORM' in flag for flag in value):
+                print(section[4:])
+" | tr '\n' ' ') "
+  for env in $(get_pio_envs_ending_with_string "_repeater"); do
+    if [[ "$stm32" != *" $env "* ]]; then
+      echo $env
+    fi
+  done
+}
+
 # disable all debug logging flags if DISABLE_DEBUG=1 is set
 disable_debug_flags() {
   if [ "$DISABLE_DEBUG" == "1" ]; then
@@ -209,8 +227,10 @@ build_repeater_firmwares() {
 #  build_firmware "LilyGo_T3S3_sx1262_Repeater"
 #  build_firmware "RAK_4631_Repeater"
 
-  # build all repeater firmwares
-  build_all_firmwares_by_suffix "_repeater"
+  # build all repeater firmwares (not STM32: get_repeater_envs())
+  for env in $(get_repeater_envs); do
+    build_firmware $env
+  done
 
 }
 
@@ -298,7 +318,7 @@ elif [[ $1 == "get-companion-firmwares-to-build" ]]; then
   get_pio_envs_ending_with_string "_companion_radio_usb"
   get_pio_envs_ending_with_string "_companion_radio_ble"
 elif [[ $1 == "get-repeater-firmwares-to-build" ]]; then
-  get_pio_envs_ending_with_string "_repeater"
+  get_repeater_envs
 elif [[ $1 == "get-room-server-firmwares-to-build" ]]; then
   get_pio_envs_ending_with_string "_room_server"
 fi

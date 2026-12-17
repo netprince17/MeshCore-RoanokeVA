@@ -24,7 +24,7 @@ The MCU temperature is left out on boards that can't read it. Nothing is saved: 
 
 ## How it works
 
-The work is a mix of float math, a mixing pass over a buffer in RAM (1 KB, 256 bytes on STM32) and SHA-256 over
+The work is a mix of float math, a mixing pass over a buffer in RAM (1 KB) and SHA-256 over
 part of that buffer, run in small chunks. A run is split into 10 ms slices. In each slice it works until `pct` percent
 of the slice is used, then returns to the main loop, so the radio, the CLI and the watchdog keep running. At 100% the
 main loop still runs once every 10 ms, so `busy` reads about 90% on nRF52: the rest is the main loop itself, which

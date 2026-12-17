@@ -3,26 +3,25 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <SHA256.h>
 #include "SenderTracking.h"
 #include "ChannelTracking.h"
 #include "PacketTracking.h"
 #include "RoutePolicy.h"
 #include "HopPolicy.h"
+#include "ChannelPolicy.h"
+#include "ChannelKey.h"
+#include "EmergencyComms.h"
 #include "TableFile.h"
 #include "TableCli.h"
 
-// The log of recently dropped packets ('fw log'), left out on STM32 (STM32WL has 64 KB RAM)
-#if !defined(STM32_PLATFORM)
-  #define FIREWALL_LOG_ENABLED  1
-  #include "FirewallLog.h"
-  // 'fw log' filters (parseLogFilter()): FIREWALL_LOG_FILTER_ALL, a rule slot, or FIREWALL_LOG_NO_RULE
-  #define FIREWALL_LOG_FILTER_ALL     -1
-  #define FIREWALL_LOG_FILTER_BAD     -2    // not a filter
-  #define FIREWALL_LOG_FILTER_EMPTY   -3    // an empty slot
-  #define FIREWALL_LOG_REPLY_MAX      159   // longest 'fw log<p>' reply (the reply buffer holds 160 with the NUL)
-#else
-  #define FIREWALL_LOG_ENABLED  0
-#endif
+// The log of recently dropped packets ('fw log')
+#include "FirewallLog.h"
+// 'fw log' filters (parseLogFilter()): FIREWALL_LOG_FILTER_ALL, a rule slot, or FIREWALL_LOG_NO_RULE
+#define FIREWALL_LOG_FILTER_ALL     -1
+#define FIREWALL_LOG_FILTER_BAD     -2    // not a filter
+#define FIREWALL_LOG_FILTER_EMPTY   -3    // an empty slot
+#define FIREWALL_LOG_REPLY_MAX      159   // longest 'fw log<p>' reply (the reply buffer holds 160 with the NUL)
 
 // CPU time per rule ('fw cpu'), on every platform (build with -D FIREWALL_CPU_ENABLED=0 to leave it out, 512 bytes)
 #ifndef FIREWALL_CPU_ENABLED
@@ -50,6 +49,12 @@
 #define FIREWALL_HAS_ROUTE_TYPE            0x80
 #define FIREWALL_HAS_LIMIT_SLOT            0x0100
 #define FIREWALL_HAS_TABLE_LOOKUP          0x0400
+#define FIREWALL_HAS_EMCOM                 0x0800   // em: kept in flags, this bit only used in negate_set (!em:N)
+
+// FirewallRule::negate_set: the same bits, for the fields negated with '!' (FirewallTable::negatableBit(): pt, hp,
+// rb, rt, ch, rg, tl, em). A negated field matches the packets the field doesn't (!pt:adv: anything but adverts).
+// !ch still only applies to channel messages, and !tl to the packets its table handles (TableLookupResult). !em:N:
+// the rule is checked only below emergency level N. nm / ac / en / lb / lr / ls can't be negated.
 
 // FirewallRule::table_lookup: the one lookup table the packet is checked against (tl:)
 #define FIREWALL_LOOKUP_NONE               0
@@ -58,12 +63,26 @@
 #define FIREWALL_LOOKUP_SENDER_TRACKING    3      // sendtrk: the sender is over lb / lr (adv, anonreq, req, resp, txt, path)
 #define FIREWALL_LOOKUP_CHANNEL_TRACKING   4      // chantrk: the channel (channel messages) is over lb / lr
 #define FIREWALL_LOOKUP_PACKET_TRACKING    5      // pkttrk: slot ls (any packet the rule matches) is over lb / lr
+#define FIREWALL_LOOKUP_CHANNEL_POLICY     6      // chanpol: the channel message is on one of its channels
+
+// FirewallRule::flags
+#define FIREWALL_RULE_DISABLED             0x01   // en:0: the rule is kept but not checked
+#define FIREWALL_RULE_EMCOM_SHIFT          4      // em:N: the tier N (1-8) in the high 4 bits, 0 = no em setting. The
+#define FIREWALL_RULE_EMCOM_MASK           0xF0   // rule is checked only at emergency level N or above (emcomActive())
 
 // FirewallRule::action: what a rule does with a packet it matches, once all its used checks pass
 #define FIREWALL_ACTION_DROP               0
 #define FIREWALL_ACTION_FORWARD            1
 
 #define FIREWALL_NAME_LEN  8      // max characters in a rule name
+
+// Channels named in rules (ch:#name, ch:public): a fixed list shared by all rules, each rule keeping an index into
+// it. A name is free again once no rule uses it.
+#ifndef FIREWALL_CHANNEL_NAMES
+  #define FIREWALL_CHANNEL_NAMES  8
+#endif
+#define FIREWALL_CHANNEL_NAME_LEN   31    // as long as a companion's channel names (ChannelDetails::name)
+#define FIREWALL_CHANNEL_KEY_SIZE   CHANNEL_KEY_SIZE   // a channel's secret: sha256 of a #name's text, first 16 bytes
 
 #define FIREWALL_FILE  "/fw_rules_v1"   // saved rules: one "<n> - <config>" line per rule (a new format: _v2)
 
@@ -72,21 +91,18 @@
 #define FIREWALL_SENDER_PAGE_RULES 4 // sendtrk rules per 'fw senders<p>' page
 #define FIREWALL_COMMAND_MAX   160   // longest 'fw' command
 // rule field keys, in format() order, each followed by a space
-#define FIREWALL_FIELD_KEYS    "nm pt hp rb rt ch rg lb lr ls tl ac "
-// 'cmds fw' (one reply): x[p] = x<p> a page, plain x serial console only; * = serial console only
-#if FIREWALL_LOG_ENABLED && FIREWALL_CPU_ENABLED
-  #define FIREWALL_HELP_LOG_CPU  "|log[p] [n|-]|log csv*|cpu[p]|log|cpu clear"
-#elif FIREWALL_LOG_ENABLED
-  #define FIREWALL_HELP_LOG_CPU  "|log[p] [n|-]|log csv*|log clear"
-#elif FIREWALL_CPU_ENABLED
-  #define FIREWALL_HELP_LOG_CPU  "|cpu[p]|cpu clear"
+#define FIREWALL_FIELD_KEYS    "nm pt hp rb rt ch rg lb lr ls tl ac en em "
+// 'help fw' (one reply): the commands that work over LoRa (x<p>: a page, plain x on the serial console), then the
+// ones that clear collected data (the rules stay). Serial-only commands and settings are in the docs.
+#if FIREWALL_CPU_ENABLED
+  #define FIREWALL_HELP_LOG_CPU  "|log<p> [<n>]|cpu<p>"
+  #define FIREWALL_HELP_CLEAR    "fw senders|log|cpu clear"
 #else
-  #define FIREWALL_HELP_LOG_CPU  ""
+  #define FIREWALL_HELP_LOG_CPU  "|log<p> [<n>]"
+  #define FIREWALL_HELP_CLEAR    "fw senders|log clear"
 #endif
-#define FIREWALL_HELP  "fw [<n> [-] [k:v|k]]|show[p]|counts*|senders[p]" FIREWALL_HELP_LOG_CPU \
-                       "|insert|collapse <n>|clear|setdefault|save|reload|unsave"
-// 'cmds senders' (one reply): the sender tracking table's commands
-#define FIREWALL_SENDERS_HELP  "fw senders[p]|senders clear|senders autofill [<n>]; clear: forget every sender, "                                "autofill: fill free records with made-up active senders, for testing"
+#define FIREWALL_HELP  "fw [<n> [-] [k:v|k]]|show<p>|senders<p>" FIREWALL_HELP_LOG_CPU \
+                       "|insert <n>|collapse <n>|clear|setdefault|save|reload|unsave\n" FIREWALL_HELP_CLEAR
 
 // Default rules (loadDefaults(), when none are saved, or 'fw setdefault'): set() configs, into slots 0, 1, 2...
 // "" leaves its slot empty; nullptr ends the list.
@@ -122,8 +138,14 @@ static const char* const FIREWALL_DEFAULT_RULES[] = {
   //"nm:pthlm1   pt:path    hp:0-4      tl:sendtrk       lb:15 lr:30m ac:drop",
   //"nm:pthlm2   pt:path    hp:5-12      tl:sendtrk       lb:15 lr:60m ac:drop",
 
+  // during emcom 2+, drop all packets further than 10 hops away
+  "nm:emmaxhop            hp:11-63                                  ac:drop em:2",
+
+  // during emcom 1+, drop messages to channels not in the channel policy table
+  "nm:emchapol                        !tl:chanpol                   ac:drop em:1",
+
   // wardriving should be stopped locally
-  "nm:wrdrvlm  pt:grptxt  hp:3-63 ch:81                             ac:drop",
+  "nm:wrdrvlm  pt:grptxt  hp:3-63 ch:#wardriving                    ac:drop",
 
   // limit distant messages to each channel, prioritize local messages
   "nm:chanlm1             hp:0-8      tl:chantrk       lb:8  lr:15s ac:fwd",
@@ -140,9 +162,17 @@ static const char* const FIREWALL_DEFAULT_RULES[] = {
   nullptr
 };
 
+// a channel named in a rule: its name as ch: takes it, and its secret, for checking a message's MAC
+struct FirewallChannelName {
+  char     name[FIREWALL_CHANNEL_NAME_LEN + 1];   // "#name" or "public", empty = never used
+  uint8_t  key[FIREWALL_CHANNEL_KEY_SIZE];
+};
+
 struct FirewallRule {
   char     name[FIREWALL_NAME_LEN + 1];   // rule name, null-terminated, empty = no name
+  uint8_t  channel_name;           // ch:#name / ch:public: FirewallTable::_channel_names index + 1, 0 = by hash only
   uint16_t param_set;              // FIREWALL_HAS_* bits: which fields below are set, 0 = empty slot
+  uint16_t negate_set;             // FIREWALL_HAS_* bits: which set fields are negated (!pt:adv)
 
   // packet matches
   uint8_t  packet_type;            // PAYLOAD_TYPE_* the rule applies to
@@ -155,6 +185,7 @@ struct FirewallRule {
   uint8_t  table_lookup;           // FIREWALL_LOOKUP_*: the lookup table the packet is checked against
   uint8_t  limit_burst;            // packets allowed in a row: per sender, channel or slot (lb)
   uint8_t  limit_slot;             // PacketTracking slot (ls), for tl:pkttrk
+  uint8_t  flags;                  // FIREWALL_RULE_* bits and the em tier (in what was padding before limit_recovery)
   uint32_t limit_recovery;         // seconds per packet earned back after the burst, 1 or more
   uint16_t region_id;              // RegionEntry::id the packet must be in, 0 = '*' (un-scoped flood packets)
 
@@ -165,26 +196,26 @@ struct FirewallRule {
   // packet stats
   uint32_t match_count;            // times this rule has taken action (runtime counter, not a setting)
 };
-static_assert(sizeof(FirewallRule) == 32, "firewall rule must stay 32 bytes");
+static_assert(sizeof(FirewallRule) == 36, "firewall rule must stay 36 bytes");
 static_assert(FIREWALL_MAX_RULES <= SENDER_TRACKING_MAX_RULES, "sender tracking keeps rule slots in 5 bits");
-#if FIREWALL_LOG_ENABLED
+static_assert(FIREWALL_CHANNEL_NAMES <= 32, "isPacketAllowedForward() keeps a bit per channel name");
 static_assert(FIREWALL_MAX_RULES < FIREWALL_LOG_OLD_RULE, "the firewall log keeps rule slots in 8 bits");
 static_assert(FIREWALL_LOG_TABLE_ROUTEPOL == FIREWALL_LOOKUP_ROUTE_POLICY && FIREWALL_LOG_TABLE_HOPPOL == FIREWALL_LOOKUP_HOP_POLICY
               && FIREWALL_LOG_TABLE_SENDTRK == FIREWALL_LOOKUP_SENDER_TRACKING
               && FIREWALL_LOG_TABLE_CHANTRK == FIREWALL_LOOKUP_CHANNEL_TRACKING
-              && FIREWALL_LOG_TABLE_PKTTRK == FIREWALL_LOOKUP_PACKET_TRACKING, "firewall log tables must match tl:");
-#endif
+              && FIREWALL_LOG_TABLE_PKTTRK == FIREWALL_LOOKUP_PACKET_TRACKING
+              && FIREWALL_LOG_TABLE_CHANPOL == FIREWALL_LOOKUP_CHANNEL_POLICY, "firewall log tables must match tl:");
 
 class FirewallTable : private TableCli {
   FirewallRule _rules[FIREWALL_MAX_RULES];   // rules in slot order, empty slots (param_set 0) anywhere
+  FirewallChannelName _channel_names[FIREWALL_CHANNEL_NAMES];   // channels named in rules (ch:#name, ch:public)
   SenderTracking _senders;                   // allowances per sender, for rules with FIREWALL_LOOKUP_SENDER_TRACKING
   ChannelTracking _channels;                 // allowances per channel, for rules with FIREWALL_LOOKUP_CHANNEL_TRACKING
   PacketTracking<PACKET_TRACKING_SLOTS> _packets;   // numbered allowances, for rules with FIREWALL_LOOKUP_PACKET_TRACKING
   RoutePolicy _route_policy;                 // repeater routes, for rules with FIREWALL_LOOKUP_ROUTE_POLICY
   HopPolicy _hop_policy;                     // hop limits per packet property, for rules with FIREWALL_LOOKUP_HOP_POLICY
-#if FIREWALL_LOG_ENABLED
+  ChannelPolicy _channel_policy;             // listed channels, for rules with FIREWALL_LOOKUP_CHANNEL_POLICY
   FirewallLog _log;                          // recently dropped packets ('fw log')
-#endif
 #if FIREWALL_CPU_ENABLED
   FirewallCpu<FIREWALL_MAX_RULES> _cpu;      // CPU time per rule ('fw cpu')
 #endif
@@ -195,7 +226,7 @@ class FirewallTable : private TableCli {
   char _skipped_note[48];                    // the first one skipped, eg. "rule 5: unknown region us-vx"
 
 public:
-  FirewallTable(): _rules(), _fs(nullptr), _regions(nullptr), _unknown_region(false), _skipped(0) {
+  FirewallTable(): _rules(), _channel_names(), _fs(nullptr), _regions(nullptr), _unknown_region(false), _skipped(0) {
     _skipped_note[0] = 0;
   }   // _rules() zero-fills: every slot starts empty
 
@@ -208,6 +239,7 @@ public:
     _senders.setSeed(seed);
     _route_policy.begin(fs);
     _hop_policy.begin(fs);
+    _channel_policy.begin(fs);
     if (fs->exists(FIREWALL_FILE)) {
       const char* err = load();   // falls back to the defaults if it fails
       if (err != nullptr) MESH_DEBUG_PRINTLN("FirewallTable: saved rules not loaded (%s), using the defaults", err);
@@ -299,104 +331,139 @@ public:
   // the hop policy (rules with tl:hoppol)
   HopPolicy* getHopPolicy() { return &_hop_policy; }
 
+  // the channel policy (rules with tl:chanpol)
+  ChannelPolicy* getChannelPolicy() { return &_channel_policy; }
+
   // Checks a flood packet against the rules in slot order. The first rule whose set fields all match decides:
   // returns true for fwd, false for drop (its match_count goes up). No rule decides: false.
   // Expects Packet.h and RegionMap.h to be included first, as MyMesh.h does.
 
-  bool isPacketAllowedForward(const mesh::Packet* packet, const RegionEntry* region, uint64_t uptime_millis) {
+  bool isPacketAllowedForward(const mesh::Packet* packet, const RegionEntry* region, uint64_t uptime_millis,
+                              uint8_t emcom_level) {
     uint8_t packet_type = packet->getPayloadType();
     uint8_t hop_count = realHopCount(packet);
     bool is_channel = (packet_type == PAYLOAD_TYPE_GRP_TXT || packet_type == PAYLOAD_TYPE_GRP_DATA)
                       && packet->payload_len > 0;
+    uint32_t mac_checked = 0;   // channel names whose MAC check has run on this packet (a bit per name)
+    uint32_t mac_matched = 0;   // and of those, the ones it passed
 
     for (int i = 0; i < FIREWALL_MAX_RULES; i++) {
       FirewallRule* r = &_rules[i];
 
-      // empty slot: no rule here
-      if (r->param_set == 0) continue;
+      // empty slot: no rule here. Disabled (en:0), or em:N outside its emergency levels: kept, but not checked (nor
+      // timed by 'fw cpu')
+      if (r->param_set == 0 || (r->flags & FIREWALL_RULE_DISABLED) || !emcomActive(ruleEmcom(r), emcom_level)) continue;
 
 #if FIREWALL_CPU_ENABLED
       FirewallCpu<FIREWALL_MAX_RULES>::Timer timer(_cpu, i);   // counts this rule's time on continue / return
 #endif
 
-      // packet matches, does this rule apply to the packet?
+      // packet matches, does this rule apply to the packet? A negated field (negate_set) applies to the packets
+      // the field doesn't match: failed() is true when the packet doesn't pass the field, negated or not.
+      uint16_t neg = r->negate_set;
       // packet type set: the rule only applies to packets of that type
-      if ((r->param_set & FIREWALL_HAS_PACKET_TYPE) && r->packet_type != packet_type) continue;
+      if ((r->param_set & FIREWALL_HAS_PACKET_TYPE)
+          && failed(r->packet_type == packet_type, neg, FIREWALL_HAS_PACKET_TYPE)) continue;
 
       // hop count set: the rule only applies to packets whose hop count (repeaters passed) is in the rule's
       // range, hop_min to hop_max
-      if ((r->param_set & FIREWALL_HAS_HOP_COUNT) && (hop_count < r->hop_min || hop_count > r->hop_max)) continue;
+      if ((r->param_set & FIREWALL_HAS_HOP_COUNT)
+          && failed(hop_count >= r->hop_min && hop_count <= r->hop_max, neg, FIREWALL_HAS_HOP_COUNT)) continue;
 
       // route bytes set: the rule only applies to packets whose path uses that many bytes per hop (1, 2 or 3)
-      if ((r->param_set & FIREWALL_HAS_ROUTE_BYTES) && packet->getPathHashSize() != r->route_bytes) continue;
+      if ((r->param_set & FIREWALL_HAS_ROUTE_BYTES)
+          && failed(packet->getPathHashSize() == r->route_bytes, neg, FIREWALL_HAS_ROUTE_BYTES)) continue;
 
       // packet checks, all of them must pass
       // route type check: the packet must have exactly that ROUTE_TYPE_* (scoped/un-scoped flood or direct)
-      if ((r->param_set & FIREWALL_HAS_ROUTE_TYPE) && packet->getRouteType() != r->route_type) continue;
+      if ((r->param_set & FIREWALL_HAS_ROUTE_TYPE)
+          && failed(packet->getRouteType() == r->route_type, neg, FIREWALL_HAS_ROUTE_TYPE)) continue;
 
-      // channel hash check: the packet must be a channel message on the rule's channel
-      if ((r->param_set & FIREWALL_HAS_CHANNEL_HASH) && (!is_channel || packet->payload[0] != r->channel_hash)) continue;
+      // channel check: the packet must be a channel message (negated too) on the rule's channel: its hash, and
+      // for a named channel its MAC must also check out with the channel's secret
+      if (r->param_set & FIREWALL_HAS_CHANNEL_HASH) {
+        if (!is_channel) continue;
+        bool on_channel = packet->payload[0] == r->channel_hash
+                          && (r->channel_name == 0
+                              || isNamedChannel(packet, r->channel_name - 1, mac_checked, mac_matched));
+        if (failed(on_channel, neg, FIREWALL_HAS_CHANNEL_HASH)) continue;
+      }
 
       // region check: the packet must be in the rule's region, or for 0 ('*') be an un-scoped flood packet
       if (r->param_set & FIREWALL_HAS_REGION) {
+        bool in_region;
         if (r->region_id == 0) {
-          if (packet->getRouteType() != ROUTE_TYPE_FLOOD) continue;      // '*': un-scoped floods only
+          in_region = packet->getRouteType() == ROUTE_TYPE_FLOOD;               // '*': un-scoped floods only
         } else {
-          if (region == nullptr || region->id != r->region_id) continue;    // must be in the rule's region
+          in_region = region != nullptr && region->id == r->region_id;          // must be in the rule's region
         }
+        if (failed(in_region, neg, FIREWALL_HAS_REGION)) continue;
       }
 
       // table lookup check, last (the tracking tables count the packet): the packet must match the rule's table.
       // The tracking tables match a packet over its allowance; one within it is counted and goes on to the next
-      // rule. A packet type the table doesn't handle doesn't match. Route / hop entries that matched are counted if
-      // the rule acts.
+      // rule. Negated (!tl:), the rule applies to the packets that don't match: within their allowance, on no
+      // route / channel, within every hop limit. A packet the table doesn't handle (eg. a DM for chanpol, a packet
+      // no hop limit applies to) never matches, negated or not. Route / hop / channel entries that matched are
+      // counted if the rule acts; a negated match has none, so the firewall log gets no key for those tables.
       int route_slot = -1;   // route policy slot that matched
       int hop_entry = -1;    // hop policy entry that matched
+      int channel_slot = -1; // channel policy slot that matched
       uint8_t log_table = FIREWALL_LOOKUP_NONE;   // the table, and its key for the packet, for the firewall log
       uint32_t log_key = 0;
       if (r->param_set & FIREWALL_HAS_TABLE_LOOKUP) {
+        TableLookupResult result;
         if (r->table_lookup == FIREWALL_LOOKUP_ROUTE_POLICY) {         // the path matches one of its routes
           // the path after any dummy hashes at its start (realHopCount()), so ps:start is the first real repeater
           uint8_t size = packet->getPathHashSize();
           uint8_t dummies = packet->getPathHashCount() - hop_count;
           route_slot = _route_policy.findMatch(&packet->path[dummies * size], size, hop_count);
-          if (route_slot < 0) continue;
+          result = route_slot >= 0 ? LOOKUP_MATCH : LOOKUP_NO_MATCH;   // every flood packet has a path
           log_key = route_slot;
         } else if (r->table_lookup == FIREWALL_LOOKUP_HOP_POLICY) {    // over a hop limit that applies to it
-          hop_entry = _hop_policy.findMatch(packet, hop_count);
-          if (hop_entry < 0) continue;
+          result = _hop_policy.lookup(packet, hop_count, hop_entry);
           log_key = hop_entry;
         } else if (r->table_lookup == FIREWALL_LOOKUP_SENDER_TRACKING) {   // sender over lb / lr (this rule's clock)
-          if (!_senders.isOverLimit(packet, i, uptime_millis, r->limit_recovery, r->limit_burst)) continue;
-          log_key = SenderTracking::logKeyOf(packet);
+          result = _senders.lookup(packet, i, uptime_millis, r->limit_recovery, r->limit_burst);
+          if (result != LOOKUP_NOT_HANDLED) log_key = SenderTracking::logKeyOf(packet);
         } else if (r->table_lookup == FIREWALL_LOOKUP_CHANNEL_TRACKING) {  // channel over lb / lr
-          if (!_channels.isOverLimit(packet, uptime_millis, r->limit_recovery, r->limit_burst)) continue;
-          log_key = packet->payload[0];   // the channel hash (isOverLimit() only matches channel messages)
-        } else if (r->table_lookup == FIREWALL_LOOKUP_PACKET_TRACKING) {   // slot ls over lb / lr
-          if (!_packets.isOverLimit(r->limit_slot, uptime_millis, r->limit_recovery, r->limit_burst)) continue;
+          result = _channels.lookup(packet, uptime_millis, r->limit_recovery, r->limit_burst);
+          if (result != LOOKUP_NOT_HANDLED) log_key = packet->payload[0];   // the channel hash
+        } else if (r->table_lookup == FIREWALL_LOOKUP_PACKET_TRACKING) {   // slot ls over lb / lr (any packet)
+          bool over = _packets.isOverLimit(r->limit_slot, uptime_millis, r->limit_recovery, r->limit_burst);
+          result = over ? LOOKUP_MATCH : LOOKUP_NO_MATCH;
           log_key = r->limit_slot;
+        } else if (r->table_lookup == FIREWALL_LOOKUP_CHANNEL_POLICY) {    // a channel message on one of its channels
+          result = _channel_policy.lookup(packet, emcom_level, channel_slot);
+          log_key = channel_slot;
         } else {
           continue;   // unknown table
         }
-        log_table = r->table_lookup;
+        if (result == LOOKUP_NOT_HANDLED) continue;
+        if (failed(result == LOOKUP_MATCH, neg, FIREWALL_HAS_TABLE_LOOKUP)) continue;
+        bool keyed = !(neg & FIREWALL_HAS_TABLE_LOOKUP) || r->table_lookup == FIREWALL_LOOKUP_SENDER_TRACKING
+                     || r->table_lookup == FIREWALL_LOOKUP_CHANNEL_TRACKING
+                     || r->table_lookup == FIREWALL_LOOKUP_PACKET_TRACKING;   // negated policy tables: no entry
+        if (keyed) {
+          log_table = r->table_lookup;
+        } else {
+          log_key = 0;
+        }
       }
 
       // all used checks passed: this rule decides, using its action
       r->match_count++;
       if (route_slot >= 0) _route_policy.addMatch(route_slot);
       if (hop_entry >= 0) _hop_policy.addMatch(hop_entry);
-#if FIREWALL_LOG_ENABLED
+      if (channel_slot >= 0) _channel_policy.addMatch(channel_slot);
       if (r->action != FIREWALL_ACTION_FORWARD) {
         _log.add(uptime_millis, i, packet_type, packet->getRouteType(), packet->getPathHashSize(), hop_count,
                  log_table, log_key);
       }
-#endif
       return r->action == FIREWALL_ACTION_FORWARD;
     }
-#if FIREWALL_LOG_ENABLED
     _log.add(uptime_millis, FIREWALL_LOG_NO_RULE, packet_type, packet->getRouteType(), packet->getPathHashSize(),
              hop_count, FIREWALL_LOOKUP_NONE, 0);
-#endif
     return false;   // no rule decided: drop
   }
 
@@ -406,8 +473,11 @@ public:
   // (both needed, and ls for pkttrk; lb x lr at most 32640 minutes for sendtrk). All or nothing. Returns nullptr,
   // or an error message. Keys and values:
   //   nm:<name, 8>  pt:<type name|0-15>  hp:<N|A-B|<N|>N>  rb:<1-3>  rt:<tflood|flood|direct|tdirect|0-3>
-  //   ch:<hex>  rg:<region name|*>  lb:<0-255>  lr:<N minutes | Ns | Nm | Nh | Nd>
-  //   tl:<routepol|hoppol|sendtrk|chantrk|pkttrk>  ls:<0-15>  ac:<drop|fwd>
+  //   ch:<hex|#name|public>  rg:<region name|*>  lb:<0-255>  lr:<N minutes | Ns | Nm | Nh | Nd>
+  //   tl:<routepol|hoppol|chanpol|sendtrk|chantrk|pkttrk>  ls:<0-15>  ac:<drop|fwd>  en:<0|1, default 1>
+  //   em:<1-8>
+  // A '!' before pt, hp, rb, rt, ch, rg, tl or em negates the field (!pt:adv); giving the field again without '!'
+  // (or unsetting it) ends that. Not !pt with tl:sendtrk.
   const char* set(int number, bool reset, const char* config) {
     _unknown_region = false;   // set by parseRegion() if the rg name isn't in the region list
     if (number < 0 || number >= FIREWALL_MAX_RULES) return "bad rule number";
@@ -427,14 +497,22 @@ public:
       while (*p == ' ') p++;   // skip spaces between fields
       if (*p == 0) break;
 
-      // one field: "xx:value"
+      // one field: "xx:value", or "!xx:value" negated
       const char* field = p;
       while (*p != 0 && *p != ' ') p++;
       int field_len = p - field;
-      if (field_len < 4 || field[2] != ':') return "bad field, use xx:value";
+      bool negate = (field[0] == '!');
+      if (negate) {
+        field++;
+        field_len--;
+      }
+      if (field_len < 4 || field[2] != ':') return "bad field, use xx:value or !xx:value";
       const char* v = field + 3;   // the value
       int v_len = field_len - 3;
       bool unset = (v_len == 1 && v[0] == '-');
+      uint16_t field_bit = negatableBit(field);   // its FIREWALL_HAS_* bit, 0 if it can't be negated
+      if (negate && field_bit == 0) return "! only goes with pt, hp, rb, rt, ch, rg, tl or em";
+      if (negate && unset) return "!xx:- not used, xx:- unsets a field";
       uint32_t n;
       any_field = true;
 
@@ -503,11 +581,16 @@ public:
           r.param_set |= FIREWALL_HAS_ROUTE_TYPE;
         }
 
-      } else if (isKey(field, "ch")) {   // channel hash
+      } else if (isKey(field, "ch")) {   // channel: its hash, or its name (a #name channel or public)
         if (unset) {
           r.param_set &= ~FIREWALL_HAS_CHANNEL_HASH;
+          r.channel_name = 0;
+        } else if (v[0] == '#' || isWord(v, v_len, "public")) {
+          const char* err = parseChannelName(v, v_len, r);
+          if (err != nullptr) return err;
         } else {
-          if (!parseHexByte(v, v_len, r.channel_hash)) return "bad ch value, hex 00-ff";
+          if (!parseHexByte(v, v_len, r.channel_hash)) return "bad ch value, hex 00-ff, #name or public";
+          r.channel_name = 0;
           r.param_set |= FIREWALL_HAS_CHANNEL_HASH;
         }
 
@@ -556,17 +639,41 @@ public:
         }
         has_action = true;
 
+      } else if (isKey(field, "en")) {   // enabled: en:0 keeps the rule but doesn't check it
+        if (isWord(v, v_len, "0")) {
+          r.flags |= FIREWALL_RULE_DISABLED;
+        } else if (isWord(v, v_len, "1")) {
+          r.flags &= ~FIREWALL_RULE_DISABLED;
+        } else {
+          return "bad en value, 0 or 1";
+        }
+
+      } else if (isKey(field, "em")) {   // emergency tier: em:N checked from level N up, !em:N below it
+        r.flags &= ~FIREWALL_RULE_EMCOM_MASK;
+        if (!unset) {
+          uint8_t tier;
+          if (!parseEmcom(v, v_len, tier)) return "bad em value, 1-8 (em:- removes it)";
+          r.flags |= tier << FIREWALL_RULE_EMCOM_SHIFT;
+        }
+
       } else if (isKey(field, "tl")) {   // table lookup
         if (unset) {
           r.table_lookup = FIREWALL_LOOKUP_NONE;
           r.param_set &= ~FIREWALL_HAS_TABLE_LOOKUP;
         } else {
-          if (!parseTableLookup(v, v_len, r.table_lookup)) return "bad tl value, routepol, hoppol, sendtrk, chantrk or pkttrk";
+          if (!parseTableLookup(v, v_len, r.table_lookup)) return "bad tl value, routepol, hoppol, chanpol, sendtrk, chantrk or pkttrk";
           r.param_set |= FIREWALL_HAS_TABLE_LOOKUP;
         }
 
       } else {
         return unknownField(field);
+      }
+
+      // a field given in full: negated only if it has '!' now (an unset field isn't negated)
+      if (negate) {
+        r.negate_set |= field_bit;
+      } else {
+        r.negate_set &= ~field_bit;
       }
     }
 
@@ -575,9 +682,7 @@ public:
       if (any_field) return "rule needs a match or check field";   // eg. only nm / ac
       _rules[number] = FirewallRule();   // empty config: empty slot
       _senders.forgetRule(number);
-#if FIREWALL_LOG_ENABLED
       _log.forgetRule(number);           // its log entries are kept, as from an old rule
-#endif
 #if FIREWALL_CPU_ENABLED
       _cpu.forgetRule(number);
 #endif
@@ -597,6 +702,10 @@ public:
       return "lb / lr need tl:sendtrk, chantrk or pkttrk";
     }
     if (packet_tracking && !(r.param_set & FIREWALL_HAS_LIMIT_SLOT)) return "tl:pkttrk needs ls";
+    // negation: sendtrk tracks some packet types only
+    if (tracking && r.table_lookup == FIREWALL_LOOKUP_SENDER_TRACKING && (r.negate_set & FIREWALL_HAS_PACKET_TYPE)) {
+      return "!pt not used with tl:sendtrk";
+    }
     if (!packet_tracking && (r.param_set & FIREWALL_HAS_LIMIT_SLOT)) return "ls needs tl:pkttrk";
     if (tracking && r.table_lookup == FIREWALL_LOOKUP_SENDER_TRACKING
         && (uint32_t)r.limit_burst * ((r.limit_recovery + 59) / 60) > SENDER_TRACKING_MAX_WINDOW) {
@@ -606,12 +715,17 @@ public:
       return err;
     }
 
+    // the rule must fit a saved line and a command ("<n> - <config>"): long ch names and rg names can make it too long
+    char line[FIREWALL_COMMAND_MAX + 64];
+    int line_len = sprintf(line, "%d - ", number);
+    if (line_len + formatConfig(&r, &line[line_len]) > FIREWALL_COMMAND_MAX - 1) {
+      return "rule too long, use shorter ch or rg names";
+    }
+
     if (reset) {   // a new rule: its sender clocks start over (field edits keep them)
       r.match_count = 0;
       _senders.forgetRule(number);
-#if FIREWALL_LOG_ENABLED
       _log.forgetRule(number);   // the old rule's log entries aren't the new rule's drops
-#endif
 #if FIREWALL_CPU_ENABLED
       _cpu.forgetRule(number);   // as match_count
 #endif
@@ -634,9 +748,7 @@ public:
   void clear() {
     for (int i = 0; i < FIREWALL_MAX_RULES; i++) _rules[i] = FirewallRule();
     _senders.clear();
-#if FIREWALL_LOG_ENABLED
     _log.clear();
-#endif
 #if FIREWALL_CPU_ENABLED
     _cpu.clear();
 #endif
@@ -656,6 +768,12 @@ public:
     if (number < 0 || number >= FIREWALL_MAX_RULES) return nullptr;
     if (_rules[number].param_set == 0) return nullptr;
     return &_rules[number];
+  }
+
+  // true if a packet fails a rule field: it didn't match the field ('matched' false), or the field is negated
+  // ('bit' in 'negate_set') and it did
+  static bool failed(bool matched, uint16_t negate_set, uint16_t bit) {
+    return matched == ((negate_set & bit) != 0);
   }
 
   // Repeaters the packet has really passed: its path hashes, less any dummy 3-byte 000000 hashes at the start (a
@@ -713,8 +831,9 @@ public:
       if (!(r->param_set & FIREWALL_HAS_ROUTE_TYPE)) return -1;
       return sprintf(dest, "%s", routeTypeName(r->route_type));
     }
-    if (isKey(key, "ch")) {
+    if (isKey(key, "ch")) {   // the channel's name if it was set by name, else its hash
       if (!(r->param_set & FIREWALL_HAS_CHANNEL_HASH)) return -1;
+      if (r->channel_name != 0) return sprintf(dest, "%s", _channel_names[r->channel_name - 1].name);
       return sprintf(dest, "%02x", r->channel_hash);
     }
     if (isKey(key, "rg")) {   // the region's name ("#<id>?" if it's no longer in the region list)
@@ -747,20 +866,68 @@ public:
       if (r->action == FIREWALL_ACTION_FORWARD) return sprintf(dest, "fwd");
       return sprintf(dest, "drop");
     }
+    if (isKey(key, "en")) return sprintf(dest, "%d", isEnabled(r) ? 1 : 0);
+    if (isKey(key, "em")) {
+      uint8_t tier = ruleEmcom(r) & EMCOM_TIER_MASK;
+      if (tier == 0) return -1;
+      return sprintf(dest, "%d", tier);
+    }
     return -1;
   }
 
-  // Writes rule 'number' as set() config (up to ~120 characters). Returns the length, 0 if the slot is empty.
+  // true unless rule 'r' is disabled (en:0)
+  static bool isEnabled(const FirewallRule* r) {
+    return !(r->flags & FIREWALL_RULE_DISABLED);
+  }
+
+  // the em setting of rule 'r', as emcomActive() takes it: the tier, and EMCOM_NEGATED for !em:N
+  static uint8_t ruleEmcom(const FirewallRule* r) {
+    uint8_t em = (r->flags & FIREWALL_RULE_EMCOM_MASK) >> FIREWALL_RULE_EMCOM_SHIFT;
+    if (em != 0 && (r->negate_set & FIREWALL_HAS_EMCOM)) em |= EMCOM_NEGATED;
+    return em;
+  }
+
+  // Writes the state notes of rule 'r' for lists, each after 'sep': "en:0" if disabled, then its em setting
+  // ("em:2", "!em:1"). Returns the length, 0 if neither.
+  static int formatNotes(const FirewallRule* r, const char* sep, char* dest) {
+    int n = 0;
+    dest[0] = 0;
+    if (!isEnabled(r)) n += sprintf(&dest[n], "%sen:0", sep);
+    char em[8];
+    if (formatEmcom(ruleEmcom(r), em) > 0) n += sprintf(&dest[n], "%s%s", sep, em);
+    return n;
+  }
+
+  // enabled rules with em:N (not !em:N) that are checked at emergency level 'level', for the 'emcom' reply
+  int countEmcomRules(uint8_t level) const {
+    int n = 0;
+    for (int i = 0; i < FIREWALL_MAX_RULES; i++) {
+      const FirewallRule* r = getRule(i);
+      if (r == nullptr || !isEnabled(r)) continue;
+      uint8_t em = ruleEmcom(r);
+      if ((em & EMCOM_TIER_MASK) != 0 && !(em & EMCOM_NEGATED) && emcomActive(em, level)) n++;
+    }
+    return n;
+  }
+
+  // Writes rule 'number' as set() config (set() keeps a rule short enough for a saved line). Returns the length,
+  // 0 if the slot is empty.
   int format(int number, char* dest) const {
     dest[0] = 0;
     const FirewallRule* r = getRule(number);
     if (r == nullptr) return 0;
+    return formatConfig(r, dest);
+  }
 
+  // Writes rule 'r' as set() config. Returns the length.
+  int formatConfig(const FirewallRule* r, char* dest) const {
+    dest[0] = 0;
     int n = 0;
     for (const char* key = FIREWALL_FIELD_KEYS; *key != 0; key += 3) {
+      if (isKey(key, "en") && isEnabled(r)) continue;   // en:0 only, so enabled rules read as before
       int start = n;
       if (n > 0) dest[n++] = ' ';
-      n += sprintf(&dest[n], "%.2s:", key);
+      n += formatFieldKey(r, key, &dest[n]);
       int len = formatField(r, key, &dest[n]);
       if (len < 0) {
         n = start;   // field not set: take its key back out
@@ -803,8 +970,10 @@ public:
       if (r == nullptr) continue;
       const char* name = r->name;
       if (name[0] == 0) name = "?";
-      sprintf(line, "%2d %-8s %-4s %10lu\n", i, name, r->action == FIREWALL_ACTION_FORWARD ? "fwd" : "drop",
-              (unsigned long)r->match_count);
+      char notes[16];
+      formatNotes(r, "  ", notes);
+      sprintf(line, "%2d %-8s %-4s %10lu%s\n", i, name, r->action == FIREWALL_ACTION_FORWARD ? "fwd" : "drop",
+              (unsigned long)r->match_count, notes);
       out.print(line);
       rules++;
     }
@@ -823,7 +992,7 @@ public:
     int total, left_over;
     countSenders(uptime_millis, tracked, maxed, total, left_over);
 
-    char line[100];
+    char line[160];   // a rule line with both notes: ~135
     sprintf(line, "senders: %d tracked, %d/%d records, %lu replaced since clear\n", total, _senders.getCount(),
             SENDER_TRACKING_SIZE, (unsigned long)_senders.getReplaced());
     out.print(line);
@@ -837,9 +1006,14 @@ public:
       if (name[0] == 0) name = "?";
       char window[16];
       formatWindow(senderWindowMinutes(r), window);
-      // dropped: the rule's match count (an ac:fwd rule forwards those packets instead: marked "fwd")
-      sprintf(line, "%2d %-8s %8d %9d %9lu  %s%s\n", i, name, tracked[i], maxed[i], (unsigned long)r->match_count,
-              window, r->action == FIREWALL_ACTION_FORWARD ? "  (fwd: forwarded, not dropped)" : "");
+      // dropped: the rule's match count (an ac:fwd rule forwards those packets instead: marked "fwd"; a !tl:sendtrk
+      // rule counts the packets within their allowance: marked "within")
+      bool within = (r->negate_set & FIREWALL_HAS_TABLE_LOOKUP) != 0;
+      char notes[16];
+      formatNotes(r, "  ", notes);
+      sprintf(line, "%2d %-8s %8d %9d %9lu  %s%s%s%s\n", i, name, tracked[i], maxed[i], (unsigned long)r->match_count,
+              window, notes, within ? "  (within: packets within their allowance)" : "",
+              r->action == FIREWALL_ACTION_FORWARD ? "  (fwd: forwarded, not dropped)" : "");
       out.print(line);
       rules++;
     }
@@ -887,7 +1061,6 @@ public:
   }
 #endif
 
-#if FIREWALL_LOG_ENABLED
   // 'fw log' / 'fw log <n>' / 'fw log -' for the serial console: too long for one reply. 'command' is the text
   // after "fw". Prints the count since boot and the entries logged, then every logged drop (of rule n, or with no
   // rule matched), newest first:
@@ -930,10 +1103,10 @@ public:
     for (int age = 0; age < _log.getCount(); age++) {
       const FirewallLogEntry* e = _log.getEntry(age);
       if (!logMatches(e, filter)) continue;
-      char when[8], type[8], key[32];
+      char when[8], type[8], key[48];   // the longest key: "chan 39 (" + a 31-character name + ")"
       FirewallLog::formatAge(e->uptime_secs, uptime_millis, when);
       formatLogType(e, type);
-      FirewallLog::formatKey(e, true, _route_policy, key);
+      FirewallLog::formatKey(e, true, _route_policy, _channel_policy, key);
       const char* route = routeTypeName(e->routeType());
       if (filter == FIREWALL_LOG_FILTER_ALL) {
         char slot[4];
@@ -957,7 +1130,6 @@ public:
     }
     return true;
   }
-#endif
 
   // CLI 'fw' ('command' is the text after "fw"). Replies, except show pages, can be pasted back as commands.
   // 'enabled': the fw.enabled setting, shown by the slot list and show pages.
@@ -965,7 +1137,7 @@ public:
   //   fw show                every rule, serial console only: handled by MyMesh (printAll())
   //   fw counts              every rule's match count, serial console only: handled by MyMesh (printCounts())
   //   fw show<p>            page p of FIREWALL_PAGE_SLOTS slots: "firewall on" / "firewall off", then
-  //                          "slot name match_count" lines
+  //                          "slot name match_count [en:0] [em:N|!em:N]" lines (en:0: disabled)
   //   fw <n>                 rule n, eg. "nm:advlm1 pt:adv ac:fwd", "-" if empty (the same as 'fw <n> show')
   //   fw <n> <words>         key:value sets a field, key shows it, show the whole rule, - clears the slot
   //                          first. All or nothing. Replies the shown values, or "OK".
@@ -1095,11 +1267,7 @@ public:
 #endif
 
     } else if (memcmp(command, "log", 3) == 0) {   // the firewall log: recently dropped packets
-#if FIREWALL_LOG_ENABLED
       handleLogCommand(&command[3], reply, uptime_millis);
-#else
-      strcpy(reply, "Err - no firewall log in this build");
-#endif
 
     } else if (strcmp(command, "unsave") == 0) {   // remove the saved rules, so the defaults load at boot
       if (_fs == nullptr || !_fs->exists(FIREWALL_FILE)) {
@@ -1118,8 +1286,8 @@ public:
         sprintf(reply, "Err - use: fw show<1-%d>", (FIREWALL_MAX_RULES + FIREWALL_PAGE_SLOTS - 1) / FIREWALL_PAGE_SLOTS);
         return;
       }
-      // "firewall on" / "off", then one line per rule: slot, name, match count (the first line keeps the rules
-      // left-aligned in clients that put a prompt before it)
+      // "firewall on" / "off", then one line per rule: slot, name, match count, en:0 if disabled, its em setting
+      // (the first line keeps the rules left-aligned in clients that put a prompt before it)
       int n;
       if (enabled) {
         n = sprintf(reply, "firewall on");
@@ -1133,8 +1301,10 @@ public:
         if (r == nullptr) continue;
         const char* name = r->name;
         if (name[0] == 0) name = "?";
-        char item[32];
-        int len = sprintf(item, "%d %s %lu", i, name, (unsigned long)r->match_count);
+        char item[40];
+        char notes[16];
+        formatNotes(r, " ", notes);
+        int len = sprintf(item, "%d %s %lu%s", i, name, (unsigned long)r->match_count, notes);
         n = addLine(reply, n, item, len, more);
         shown++;
       }
@@ -1233,7 +1403,7 @@ public:
         } else if (len != 2 || !isFieldKey(word)) {       // a set or '-'
           continue;
         } else {
-          item_len = sprintf(item, "%.2s:", word);
+          item_len = r != nullptr ? formatFieldKey(r, word, item) : sprintf(item, "%.2s:", word);
           int v = -1;
           if (r != nullptr) v = formatField(r, word, &item[item_len]);
           if (v < 0) {
@@ -1276,7 +1446,7 @@ private:
   // 'fw senders autofill [<n>]', 'args' the text after "autofill": fills the free records (or 'n' of them) with
   // made-up senders, spread evenly over the sendtrk rules, each with ids of the kind its packet type tracks (see
   // SenderTracking::autofill()). Rules that can't track a sender (lb 0, a window too long, a pt the table doesn't
-  // handle) are left out.
+  // handle) and disabled rules are left out.
   void autofillSenders(const char* args, uint64_t uptime_millis, char* reply) {
     while (*args == ' ') args++;
     long n = SENDER_TRACKING_SIZE;
@@ -1293,7 +1463,7 @@ private:
     int count = 0;
     for (int i = 0; i < FIREWALL_MAX_RULES; i++) {
       const FirewallRule* r = getRule(i);
-      if (r == nullptr || !isSenderTracking(r)) continue;
+      if (r == nullptr || !isSenderTracking(r) || !isEnabled(r)) continue;   // disabled: sees no packets
       uint32_t window = senderWindowMinutes(r);
       if (window == 0 || window > SENDER_TRACKING_MAX_WINDOW) continue;   // never tracks a sender
       uint8_t kind = SENDER_FILL_MIX;
@@ -1387,10 +1557,14 @@ private:
       }
       const char* name = r->name;
       if (name[0] == 0) name = "?";
-      char item[40];
-      // dropped: the rule's match count (an ac:fwd rule forwards those packets instead: marked "fwd")
-      int len = sprintf(item, "%d %s %d/%d (%lu%s)", i, name, tracked[i], maxed[i], (unsigned long)r->match_count,
-                        r->action == FIREWALL_ACTION_FORWARD ? " fwd" : "");
+      char item[64];
+      char notes[16];
+      formatNotes(r, " ", notes);
+      // dropped: the rule's match count (an ac:fwd rule forwards those packets instead: marked "fwd"; a !tl:sendtrk
+      // rule counts the packets within their allowance: marked "within")
+      int len = sprintf(item, "%d %s %d/%d (%lu%s%s)%s", i, name, tracked[i], maxed[i], (unsigned long)r->match_count,
+                        (r->negate_set & FIREWALL_HAS_TABLE_LOOKUP) ? " within" : "",
+                        r->action == FIREWALL_ACTION_FORWARD ? " fwd" : "", notes);
       n = addLine(reply, n, item, len, more);
       shown++;
     }
@@ -1456,7 +1630,6 @@ private:
   }
 #endif
 
-#if FIREWALL_LOG_ENABLED
   // The filter at 'p' (the rest of the command): "" all drops, "<n>" rule n's, "-" drops with no rule matched.
   int parseLogFilter(const char* p) const {
     while (*p == ' ') p++;
@@ -1571,7 +1744,7 @@ private:
       bool repeats_type = hop != nullptr && hop->property == HOP_POLICY_PACKET_TYPE;   // eg. 'req': the type again
       if (e->table != FIREWALL_LOG_TABLE_NONE && !repeats_type) {
         item[len++] = ' ';
-        len += FirewallLog::formatKey(e, false, _route_policy, &item[len]);
+        len += FirewallLog::formatKey(e, false, _route_policy, _channel_policy, &item[len]);
       }
       // The longest 5 entries fit with a count of up to 8 digits. Past 100 million drops a page of long entries
       // can run out of room: it ends early and that entry isn't shown (the next page starts after it).
@@ -1621,14 +1794,13 @@ private:
         name = (r != nullptr && r->name[0] != 0) ? r->name : "";
       }
       formatLogType(e, type);
-      FirewallLog::formatKey(e, false, _route_policy, key);
+      FirewallLog::formatKey(e, false, _route_policy, _channel_policy, key);
       uint32_t ago = now >= e->uptime_secs ? now - e->uptime_secs : 0;
       sprintf(line, "%lu,%lu,%s,%s,%s,%s,%d,%s,%s\n", (unsigned long)ago, (unsigned long)e->uptime_secs, slot, name,
               type, routeTypeName(e->routeType()), e->hops, tableLookupName(e->table), key);
       out.print(line);
     }
   }
-#endif
 
   // 'fw insert <n>': moves rules number.. down one, up to the first empty slot.
   void insertSlot(int number, char* reply) {
@@ -1651,10 +1823,8 @@ private:
     _rules[number] = FirewallRule();
     _senders.forgetRule(free_slot);                  // left over from an old rule there, if any
     _senders.moveRules(number, free_slot - 1, 1);   // sender clocks move with their rules
-#if FIREWALL_LOG_ENABLED
     _log.forgetRule(free_slot);                      // as the sender clocks
     _log.moveRules(number, free_slot - 1, 1);
-#endif
 #if FIREWALL_CPU_ENABLED
     _cpu.moveRules(number, free_slot - 1, 1);       // over the empty free_slot
     _cpu.forgetRule(number);                         // the slot opened
@@ -1680,10 +1850,8 @@ private:
     _rules[FIREWALL_MAX_RULES - 1] = FirewallRule();
     _senders.forgetRule(number);                                // left over from an old rule there, if any
     _senders.moveRules(number + 1, FIREWALL_MAX_RULES - 1, -1);   // sender clocks move with their rules
-#if FIREWALL_LOG_ENABLED
     _log.forgetRule(number);                                    // as the sender clocks
     _log.moveRules(number + 1, FIREWALL_MAX_RULES - 1, -1);
-#endif
 #if FIREWALL_CPU_ENABLED
     _cpu.moveRules(number + 1, FIREWALL_MAX_RULES - 1, -1);      // over the empty slot 'number'
     _cpu.forgetRule(FIREWALL_MAX_RULES - 1);                    // the last slot, now empty
@@ -1708,12 +1876,82 @@ private:
     return n;
   }
 
+  // the FIREWALL_HAS_* bit of field 'key' if it can be negated with '!', else 0
+  static uint16_t negatableBit(const char* key) {
+    if (isKey(key, "pt")) return FIREWALL_HAS_PACKET_TYPE;
+    if (isKey(key, "hp")) return FIREWALL_HAS_HOP_COUNT;
+    if (isKey(key, "rb")) return FIREWALL_HAS_ROUTE_BYTES;
+    if (isKey(key, "rt")) return FIREWALL_HAS_ROUTE_TYPE;
+    if (isKey(key, "ch")) return FIREWALL_HAS_CHANNEL_HASH;
+    if (isKey(key, "rg")) return FIREWALL_HAS_REGION;
+    if (isKey(key, "tl")) return FIREWALL_HAS_TABLE_LOOKUP;
+    if (isKey(key, "em")) return FIREWALL_HAS_EMCOM;
+    return 0;
+  }
+
+  // Writes field 'key' of rule 'r' as set() takes it, "!xx:" if negated, else "xx:". Returns the length.
+  static int formatFieldKey(const FirewallRule* r, const char* key, char* dest) {
+    bool negated = (r->negate_set & negatableBit(key)) != 0;
+    return sprintf(dest, "%s%.2s:", negated ? "!" : "", key);
+  }
+
   // true if the 2 letters at 'key' are a rule field key (FIREWALL_FIELD_KEYS)
   static bool isFieldKey(const char* key) {
     for (const char* k = FIREWALL_FIELD_KEYS; *k != 0; k += 3) {
       if (isKey(key, k)) return true;
     }
     return false;
+  }
+
+  // Channel names (ch:#name, ch:public).
+
+  // ch:#name or ch:public into rule 'r': the channel's hash, and its entry in _channel_names (the one with that
+  // name, or a free one). A #name channel's secret is sha256 of the name's text (as the apps make it), so the case
+  // matters. Returns nullptr, or an error message.
+  const char* parseChannelName(const char* v, int v_len, FirewallRule& r) {
+    if (v_len > FIREWALL_CHANNEL_NAME_LEN || (v[0] == '#' && v_len < 2)) {
+      return "bad ch name, #name up to 31 characters or public";
+    }
+    int index = -1;
+    for (int i = 0; i < FIREWALL_CHANNEL_NAMES && index < 0; i++) {   // a name already in the list
+      const char* name = _channel_names[i].name;
+      if (name[0] != 0 && (int)strlen(name) == v_len && memcmp(name, v, v_len) == 0) index = i;
+    }
+    for (int i = 0; i < FIREWALL_CHANNEL_NAMES && index < 0; i++) {   // or one no rule uses
+      if (!isChannelNameUsed(i)) index = i;
+    }
+    if (index < 0) {
+      static char err[48];
+      sprintf(err, "too many ch names, up to %d in all rules", FIREWALL_CHANNEL_NAMES);
+      return err;
+    }
+    FirewallChannelName& c = _channel_names[index];
+    memcpy(c.name, v, v_len);
+    c.name[v_len] = 0;
+    channelSecretFromName(v, v_len, c.key);   // ChannelKey.h
+    r.channel_hash = channelHash(c.key, FIREWALL_CHANNEL_KEY_SIZE);
+    r.channel_name = index + 1;
+    r.param_set |= FIREWALL_HAS_CHANNEL_HASH;
+    return nullptr;
+  }
+
+  // true if a rule uses _channel_names[index]
+  bool isChannelNameUsed(int index) const {
+    for (int i = 0; i < FIREWALL_MAX_RULES; i++) {
+      if (_rules[i].param_set != 0 && _rules[i].channel_name == index + 1) return true;
+    }
+    return false;
+  }
+
+  // true if channel message 'packet' is on _channel_names[index]: its MAC checks out with that channel's secret.
+  // Runs the check once per packet and name ('checked' / 'matched' keep a bit per name).
+  bool isNamedChannel(const mesh::Packet* packet, int index, uint32_t& checked, uint32_t& matched) const {
+    uint32_t bit = 1UL << index;
+    if (!(checked & bit)) {
+      checked |= bit;
+      if (hasChannelMac(packet, _channel_names[index].key, FIREWALL_CHANNEL_KEY_SIZE)) matched |= bit;   // ChannelKey.h
+    }
+    return (matched & bit) != 0;
   }
 
   // set() parsing helpers, on a value given by its start and length (not null-terminated).
@@ -1833,12 +2071,13 @@ private:
     if (table == FIREWALL_LOOKUP_SENDER_TRACKING) return "sendtrk";
     if (table == FIREWALL_LOOKUP_CHANNEL_TRACKING) return "chantrk";
     if (table == FIREWALL_LOOKUP_PACKET_TRACKING) return "pkttrk";
+    if (table == FIREWALL_LOOKUP_CHANNEL_POLICY) return "chanpol";
     return "";
   }
 
-  // tl value: one table name (routepol, hoppol, sendtrk, chantrk, pkttrk)
+  // tl value: one table name (routepol, hoppol, sendtrk, chantrk, pkttrk, chanpol)
   static bool parseTableLookup(const char* s, int len, uint8_t& out) {
-    for (uint8_t table = FIREWALL_LOOKUP_ROUTE_POLICY; table <= FIREWALL_LOOKUP_PACKET_TRACKING; table++) {
+    for (uint8_t table = FIREWALL_LOOKUP_ROUTE_POLICY; table <= FIREWALL_LOOKUP_CHANNEL_POLICY; table++) {
       if (isWord(s, len, tableLookupName(table))) {
         out = table;
         return true;
