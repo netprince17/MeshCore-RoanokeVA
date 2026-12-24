@@ -48,10 +48,10 @@
 #define NBR_PAGE_ENTRIES     3      // neighbors per 'nbr show<p>' / 'nbr ping<p>' page (the longest 3 fit one reply)
 #define NBR_PAGES            ((NBR_ENTRIES + NBR_PAGE_ENTRIES - 1) / NBR_PAGE_ENTRIES)
 #define NBR_REPLY_MAX        159    // longest reply text
-#define NBR_MAX_PING_MINUTES 60     // nbr.ping.interval at most
+#define NBR_MAX_PING_MINUTES 255    // nbr.ping.interval at most: the setting is 8-bit
 #define NBR_PING_HEARD_SECS  (24UL * 3600)   // an entry is pinged if heard within this long
-#define NBR_PING_MAX         255    // nbr.ping.max at most: the ping counts are 8-bit
-#define NBR_PING_MAX_DEFAULT 32     // nbr.ping.max: pings sent to an entry, then no more until 'nbr clear'
+#define NBR_PING_MAX         32     // nbr.ping.max at most (the ping counts are 8-bit, so 255 at the very most)
+#define NBR_PING_MAX_DEFAULT 8      // nbr.ping.max: pings sent to an entry, then no more until 'nbr clear'
 #define NBR_PING_KEYS        4      // full keys per entry pinged, at most
 #define NBR_PING_QUEUE_WAIT  60000  // a ping not sent after this long in the send queue is given up on, uncounted (ms)
 #define NBR_PING_MARGIN      5000   // added to the reply deadline (ms): the neighbor's send queue

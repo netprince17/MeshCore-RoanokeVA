@@ -23,9 +23,10 @@
 //               too long, and holds: times sending was held back because the airtime budget (duty cycle) was
 //               used up (one per hold, until the next send). From Dispatcher::checkSend().
 //   looped:     packets dropped by loop detection.
+//   pool empty: received packets dropped because no packet in the shared pool was free to hold them.
 //   skipped:    relays skipped in backup mode, because a primary relayed the packet.
 //   sent:       relays sent in backup mode, because no primary was heard relaying the packet.
-//               Counts stop at their field's maximum (65535, or 255 for looped and the send queue) instead of
+//               Counts stop at their field's maximum (65535, or 255 for looped, pool empty and the send queue) instead of
 //               wrapping, so the maximum means "at least".
 
 #define STATS_HISTORY_SLOTS        288      // 24 hours
@@ -42,7 +43,7 @@
 #define STATS_HISTORY_BATTERY_MIN_MV            1000
 
 #define STATS_HISTORY_COUNT_MAX                 65535  // counts stop here
-#define STATS_HISTORY_COUNT8_MAX                255    // 1-byte counts (looped, send queue) stop here
+#define STATS_HISTORY_COUNT8_MAX                255    // 1-byte counts (looped, pool empty, send queue) stop here
 
 #define STATS_HISTORY_REPLY_SIZE                160    // CLI reply buffer, the end NUL included
 
@@ -67,8 +68,9 @@ struct StatsHistorySlot {
   int8_t   noisefloor_dbm;      // median RSSI (dBm), or STATS_HISTORY_NOISEFLOOR_NONE
   uint8_t  send_queue_peak;     // most packets waiting to be sent
   uint8_t  looped;              // packets dropped by loop detection
+  uint8_t  pool_empty;          // received packets dropped, no free pool packet
 };
-static_assert(sizeof(StatsHistorySlot) == 28, "stats history slot must stay 28 bytes (27 + 1 padding)");
+static_assert(sizeof(StatsHistorySlot) == 28, "stats history slot must stay 28 bytes");
 
 // Running totals from the Dispatcher, radio and packet tables, read when each slot ends (MyMesh::loop())
 struct StatsHistoryRunningTotals {
@@ -94,6 +96,7 @@ class StatsHistory {
   uint32_t _tx_budget_holds_now;
   bool _tx_budget_held;                                 // sending is held back now (counted once, until a send)
   uint32_t _looped_now;                                 // its looped packets so far
+  uint32_t _pool_empty_now;                             // its packets dropped for want of a pool packet so far
   uint32_t _backup_pkts_skipped_now;                    // its relays skipped for a primary so far
   uint32_t _backup_pkts_sent_now;                       // its relays sent, no primary relayed them, so far
   int8_t _noisefloor_samples[STATS_HISTORY_NOISEFLOOR_SAMPLES];   // its noise floor readings so far
@@ -107,7 +110,7 @@ public:
   StatsHistory(): _slots(), _newest(STATS_HISTORY_SLOTS - 1), _count(0), _next_slot_millis(0), _at_start(),
                   _rx_packets_now(0), _tx_packets_now(0), _fw_drops_now(0),
                   _send_queue_peak_now(0), _tx_deferred_now(0), _tx_forced_now(0), _tx_budget_holds_now(0),
-                  _tx_budget_held(false), _looped_now(0), _backup_pkts_skipped_now(0),
+                  _tx_budget_held(false), _looped_now(0), _pool_empty_now(0), _backup_pkts_skipped_now(0),
                   _backup_pkts_sent_now(0), _noisefloor_sample_count(0),
                   _next_noisefloor_sample_millis(0), _battery_sample_count(0), _next_battery_sample_millis(0) { }
 
@@ -156,7 +159,8 @@ public:
     slot.tx_forced = capped(_tx_forced_now, STATS_HISTORY_COUNT_MAX);
     slot.tx_budget_holds = capped(_tx_budget_holds_now, STATS_HISTORY_COUNT_MAX);
     slot.looped = capped(_looped_now, STATS_HISTORY_COUNT8_MAX);
-    _tx_deferred_now = _tx_forced_now = _tx_budget_holds_now = _looped_now = 0;
+    slot.pool_empty = capped(_pool_empty_now, STATS_HISTORY_COUNT8_MAX);
+    _tx_deferred_now = _tx_forced_now = _tx_budget_holds_now = _looped_now = _pool_empty_now = 0;
 
     // relays skipped for a primary, and sent because no primary relayed them (backup mode)
     slot.backup_pkts_skipped = capped(_backup_pkts_skipped_now, STATS_HISTORY_COUNT_MAX);
@@ -207,6 +211,11 @@ public:
   }
   void countLooped() {
     if (_next_slot_millis != 0) _looped_now++;
+  }
+
+  // From MyMesh::logRxPoolEmpty(): counts a received packet dropped because no pool packet was free
+  void countPoolEmpty() {
+    if (_next_slot_millis != 0) _pool_empty_now++;
   }
 
   // From MyMesh::logRx() / allowPacketForward(): counts a relay skipped because a primary relayed the packet
@@ -318,19 +327,19 @@ public:
   // reading.
   void printCsv(Print& out) const {
     out.print("min_ago,rx_pkts,tx_pkts,air_rx_pct,air_tx_pct,nf_dbm,bat_mv,fw_drops,rx_errors,"
-              "flood_dups,send_queue,tx_deferred,tx_forced,tx_holds,looped,backup_skipped,backup_sent\n");
+              "flood_dups,send_queue,tx_deferred,tx_forced,tx_holds,looped,backup_skipped,backup_sent,pool_empty\n");
     char line[128];
     for (int age = _count - 1; age >= 0; age--) {
       const StatsHistorySlot* s = getSlot(age);
       char nf[8] = "", bat[8] = "";
       if (s->noisefloor_dbm != STATS_HISTORY_NOISEFLOOR_NONE) sprintf(nf, "%d", s->noisefloor_dbm);
       if (s->battery_mv > 0) sprintf(bat, "%u", (unsigned)s->battery_mv);
-      snprintf(line, sizeof(line), "%d,%u,%u,%u,%u,%s,%s,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u\n", (age + 1) * 5,
+      snprintf(line, sizeof(line), "%d,%u,%u,%u,%u,%s,%s,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u\n", (age + 1) * 5,
                (unsigned)s->rx_packets, (unsigned)s->tx_packets,
                (unsigned)s->airtime_rx_percent, (unsigned)s->airtime_tx_percent, nf, bat, (unsigned)s->fw_drops,
                (unsigned)s->rx_errors, (unsigned)s->flood_dups, (unsigned)s->send_queue_peak,
                (unsigned)s->tx_deferred, (unsigned)s->tx_forced, (unsigned)s->tx_budget_holds, (unsigned)s->looped,
-               (unsigned)s->backup_pkts_skipped, (unsigned)s->backup_pkts_sent);
+               (unsigned)s->backup_pkts_skipped, (unsigned)s->backup_pkts_sent, (unsigned)s->pool_empty);
       out.print(line);
     }
   }
@@ -353,7 +362,7 @@ public:
     int battery_slots;                                     // slots with a battery reading
     uint32_t fw_drops, rx_errors, flood_dups;
     int send_queue_peak;                                   // the highest
-    uint32_t tx_deferred, tx_forced, tx_budget_holds, looped;
+    uint32_t tx_deferred, tx_forced, tx_budget_holds, looped, pool_empty;
     uint32_t backup_pkts_skipped, backup_pkts_sent;
   };
 
@@ -398,6 +407,7 @@ private:
       t.tx_forced += s->tx_forced;
       t.tx_budget_holds += s->tx_budget_holds;
       t.looped += s->looped;
+      t.pool_empty += s->pool_empty;
       t.backup_pkts_skipped += s->backup_pkts_skipped;
       t.backup_pkts_sent += s->backup_pkts_sent;
     }
@@ -428,12 +438,12 @@ private:
     formatBattery(bat, t);
     snprintf(reply, STATS_HISTORY_REPLY_SIZE,
              "rx: %lup\ntx: %lup\narr/art: %d%%/%d%%\nnf: %s\nbat: %s\nfw/err/dup: %lu/%lu/%lu\nsq: %d"
-             "\ndfr/frc/hld: %lu/%lu/%lu\nlp: %lu\nskp/snt: %lu/%lu",
+             "\ndfr/frc/hld: %lu/%lu/%lu\nlp/pe: %lu/%lu\nskp/snt: %lu/%lu",
              (unsigned long)t.rx_packets, (unsigned long)t.tx_packets, average(t.airtime_rx_sum, t.slots),
              average(t.airtime_tx_sum, t.slots), nf, bat,
              (unsigned long)t.fw_drops, (unsigned long)t.rx_errors, (unsigned long)t.flood_dups, t.send_queue_peak,
              (unsigned long)t.tx_deferred, (unsigned long)t.tx_forced, (unsigned long)t.tx_budget_holds,
-             (unsigned long)t.looped, (unsigned long)t.backup_pkts_skipped,
+             (unsigned long)t.looped, (unsigned long)t.pool_empty, (unsigned long)t.backup_pkts_skipped,
              (unsigned long)t.backup_pkts_sent);
   }
 

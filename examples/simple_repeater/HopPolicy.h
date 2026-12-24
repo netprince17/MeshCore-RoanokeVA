@@ -6,14 +6,16 @@
 #include "TableFile.h"
 #include "TableCli.h"
 #include "TableLookup.h"
+#include "HopDistance.h"
 
 // Hop policy, for firewall rules with tl:hoppol: a fixed list of packet properties (route type, path hash width,
 // packet type), each with an optional hop limit (repeaters passed, as the firewall's hp). A packet matches if it
-// is over any limit that applies to it. Loaded at boot from HOP_POLICY_FILE, or HOP_POLICY_DEFAULT_LIMITS.
+// is over any limit that applies to it. A limit can be a number or a hop distance setting, dN or dN+
+// (HopDistance.h). Loaded at boot from HOP_POLICY_FILE, or HOP_POLICY_DEFAULT_LIMITS.
 // flood / tflood overlap upstream's flood.max.unscoped / flood.max (checked first: the lower limit wins); adverts'
 // hop limit is upstream's flood.max.advert.
 
-#define HOP_POLICY_NONE          0xFF   // _max_hops value: no limit
+#define HOP_POLICY_NONE          0xFF   // _max_hops value: no limit (never a HopDistance setting's byte)
 #define HOP_POLICY_MAX_HOPS      64     // highest limit that can be set (a path holds at most 63 hops, so 64 is
                                         // never exceeded: no limit in effect, but shown as 64, not '-')
 
@@ -29,19 +31,19 @@
 #define HOP_POLICY_HELP  "hoppol [name:max|name]|show<p>|clear|setdefault|save|reload|unsave"
 
 // Default limits (loadDefaults(), when none are saved, or 'hoppol setdefault'): "name:max" pairs, entries not
-// named have no limit. nullptr ends the list.
+// named have no limit. nullptr ends the list. d2 (7) and d3 (10) are the hop distance settings (HopDistance.h).
 static const char* const HOP_POLICY_DEFAULT_LIMITS[] = {
-  "req:8",
-  "anonreq:8",
-  "resp:8",
-  "path:12",
-  "ack:12",
-  "txt:12",
+  "req:d2",
+  "anonreq:d2",
+  "resp:d2",
+  "path:d3",
+  "ack:d3",
+  "txt:d3",
   "trace:16",
-  "grpdata:8",
-  "multi:8",
+  "grpdata:d2",
+  "multi:d2",
   "ctrl:1",
-  "raw:8",
+  "raw:d2",
   nullptr
 };
 
@@ -56,10 +58,12 @@ struct HopPolicyEntry {
 };
 
 class HopPolicy : private TableCli {
-  uint8_t _max_hops[HOP_POLICY_ENTRIES];       // per entry: most hops allowed, HOP_POLICY_NONE = no limit
+  uint8_t _max_hops[HOP_POLICY_ENTRIES];       // per entry: most hops allowed (a HopDistance value byte),
+                                               // HOP_POLICY_NONE = no limit
   uint32_t _seen_counts[HOP_POLICY_ENTRIES];   // per entry: packets it applied to, as they passed through
   uint32_t _match_counts[HOP_POLICY_ENTRIES];  // per entry: times its limit made a firewall rule act
   FILESYSTEM* _fs;                             // where the limits are saved, set by begin()
+  const HopDistance* _dist;                    // the hop distance settings (fw.d1 - fw.d3), set by setDistances()
   // per packet property value: the entry that applies to it, -1 = none (eg. adverts have no packet type entry).
   // Filled from the entry list (getEntry()), so lookup() looks the entries up instead of checking every one.
   int8_t _by_packet_type[16];                  // PAYLOAD_TYPE_* 0-15
@@ -67,7 +71,7 @@ class HopPolicy : private TableCli {
   int8_t _by_route_bytes[4];                   // path hash width 1-3 (0 unused)
 
 public:
-  HopPolicy(): _fs(nullptr) {   // no limits, counts 0
+  HopPolicy(): _fs(nullptr), _dist(nullptr) {   // no limits, counts 0
     clear();
     memset(_by_packet_type, -1, sizeof(_by_packet_type));
     memset(_by_route_type, -1, sizeof(_by_route_type));
@@ -83,6 +87,9 @@ public:
       }
     }
   }
+
+  // the hop distance settings limits with dN / dN+ use (FirewallTable's)
+  void setDistances(const HopDistance* dist) { _dist = dist; }
 
   // At boot (from FirewallTable::begin()): loads the saved limits, or the defaults.
   void begin(FILESYSTEM* fs) {
@@ -209,13 +216,14 @@ public:
       _seen_counts[i]++;
       if (_max_hops[i] == HOP_POLICY_NONE) continue;
       limited = true;
-      if (entry < 0 && hop_count > _max_hops[i]) entry = i;
+      int limit = _dist != nullptr ? _dist->resolve(_max_hops[i]) : _max_hops[i];
+      if (entry < 0 && hop_count > limit) entry = i;
     }
     if (entry >= 0) return LOOKUP_MATCH;
     return limited ? LOOKUP_NO_MATCH : LOOKUP_NOT_HANDLED;
   }
 
-  // Sets limits from "name:max" pairs (max 0-64, '-' none); entries not named don't change. All or nothing.
+  // Sets limits from "name:max" pairs (max 0-64, dN, dN+ or '-' none); entries not named don't change. All or nothing.
   // Returns nullptr, or an error message.
   const char* set(const char* config) {
     uint8_t max_hops[HOP_POLICY_ENTRIES];   // parsed into a copy, kept only if all pairs are valid
@@ -277,15 +285,15 @@ public:
 
   // Every entry's limit ('-' none) and counts, for the serial console ('hoppol counts'): too long for one reply. A
   // header, then one "entry limit seen matched" line per entry (seen: packets it applied to, matched: times its limit
-  // made a firewall rule act).
+  // made a firewall rule act). A dN / dN+ limit shows its hops now too, eg. "d2(7)".
   void printCounts(Print& out) const {
     char line[64];
-    sprintf(line, "%-8s %5s %10s %10s\n", "entry", "limit", "seen", "matched");
+    sprintf(line, "%-8s %8s %10s %10s\n", "entry", "limit", "seen", "matched");
     out.print(line);
     for (int i = 0; i < HOP_POLICY_ENTRIES; i++) {
-      char limit[8];
-      formatMax(limit, _max_hops[i]);
-      sprintf(line, "%-8s %5s %10lu %10lu\n", getEntry(i)->name, limit, (unsigned long)_seen_counts[i],
+      char limit[16];
+      formatMaxNow(limit, _max_hops[i], "");
+      sprintf(line, "%-8s %8s %10lu %10lu\n", getEntry(i)->name, limit, (unsigned long)_seen_counts[i],
               (unsigned long)_match_counts[i]);
       out.print(line);
     }
@@ -293,7 +301,8 @@ public:
 
   // CLI 'hoppol'. Replies, except show pages, can be pasted back as commands.
   //   hoppol                 entries with a limit, eg. "txt:12 path:12"
-  //   hoppol <words>         name:max sets a limit (0-64, '-' none), name shows one, show<p> a page of
+  //   hoppol <words>         name:max sets a limit (0-64, dN, dN+ or '-' none), name shows one (a dN / dN+ limit
+  //                          with its hops now, eg. "req:d2 (7)"), show<p> a page of
   //                          HOP_POLICY_PAGE_ENTRIES ("OK", then "entry name seen/matched" lines).
   //                          All or nothing. Replies the shown values, or "OK".
   //   hoppol clear | setdefault | save | reload   (setdefault isn't saved until 'hoppol save')
@@ -392,7 +401,7 @@ public:
             n = addValue(reply, n, i, true, more);
           }
         } else {
-          n = addValue(reply, n, findEntry(word, p - word), false, more);
+          n = addValue(reply, n, findEntry(word, p - word), false, more, true);
         }
       }
       if (more > 0) sprintf(&reply[n], " +%d more", more);
@@ -428,7 +437,7 @@ private:
         const char* v = p;
         while (*p != 0 && *p != ' ') p++;
         if (!parseMax(v, p - v, max_hops[i])) {
-          snprintf(err, sizeof(err), "bad max for %s, 0-64 or -", getEntry(i)->name);
+          snprintf(err, sizeof(err), "bad max for %s, 0-64, d1-d3, d1+-d3+ or -", getEntry(i)->name);
           return err;
         }
         named[i] = true;
@@ -450,10 +459,20 @@ private:
     }
   }
 
-  // Writes a limit: the number, or '-' for none. Returns the length.
+  // Writes a limit as set() takes it: the number, dN or dN+, or '-' for none. Returns the length.
   static int formatMax(char* dest, uint8_t max_hops) {
     if (max_hops == HOP_POLICY_NONE) return sprintf(dest, "-");
-    return sprintf(dest, "%d", max_hops);
+    return HopDistance::format(max_hops, dest);
+  }
+
+  // Writes a limit as formatMax(), and for dN / dN+ its hops now after 'sep', in brackets: "d2 (7)". Returns the
+  // length.
+  int formatMaxNow(char* dest, uint8_t max_hops, const char* sep) const {
+    int n = formatMax(dest, max_hops);
+    if (max_hops != HOP_POLICY_NONE && HopDistance::isVar(max_hops) && _dist != nullptr) {
+      n += sprintf(&dest[n], "%s(%d)", sep, _dist->resolve(max_hops));
+    }
+    return n;
   }
 
   // the page number of a "show<p>" word ('len' characters), or 0
@@ -481,8 +500,9 @@ private:
   }
 
   // Adds "name:max" for entry 'i' at reply[n] (page: an "entry name seen/matched" line), or counts
-  // it in 'more' if the reply would get too long. Returns the length.
-  int addValue(char* reply, int n, int i, bool page, int& more) const {
+  // it in 'more' if the reply would get too long. 'now': a dN / dN+ limit with its hops now, "req:d2 (7)".
+  // Returns the length.
+  int addValue(char* reply, int n, int i, bool page, int& more, bool now = false) const {
     char item[40];
     int len;
     if (page) {   // "entry name seen/matched"
@@ -490,7 +510,11 @@ private:
                     (unsigned long)_match_counts[i]);
     } else {
       len = sprintf(item, "%s:", getEntry(i)->name);
-      len += formatMax(&item[len], _max_hops[i]);
+      if (now) {
+        len += formatMaxNow(&item[len], _max_hops[i], " ");
+      } else {
+        len += formatMax(&item[len], _max_hops[i]);
+      }
     }
     if (n + 1 + len > TABLE_REPLY_MAX) {
       more++;
@@ -507,20 +531,13 @@ private:
     return n + len;
   }
 
-  // a limit: 0-64, or '-' for none (HOP_POLICY_NONE). 'out' is unchanged if it isn't valid.
+  // a limit: 0-64, dN or dN+ (HopDistance.h), or '-' for none (HOP_POLICY_NONE). 'out' is unchanged if it isn't
+  // valid.
   static bool parseMax(const char* s, int len, uint8_t& out) {
     if (len == 1 && s[0] == '-') {
       out = HOP_POLICY_NONE;
       return true;
     }
-    if (len < 1 || len > 2) return false;
-    int v = 0;
-    for (int i = 0; i < len; i++) {
-      if (s[i] < '0' || s[i] > '9') return false;
-      v = v * 10 + (s[i] - '0');
-    }
-    if (v > HOP_POLICY_MAX_HOPS) return false;
-    out = v;
-    return true;
+    return HopDistance::parse(s, len, HOP_POLICY_MAX_HOPS, out);
   }
 };

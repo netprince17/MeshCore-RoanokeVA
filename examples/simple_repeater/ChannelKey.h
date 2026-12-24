@@ -11,8 +11,7 @@
 // GRP_TXT / GRP_DATA) is the first byte of sha256 of its secret. Expects MeshCore.h, Packet.h and Utils.h to be
 // included first, as MyMesh.h does.
 
-#define CHANNEL_KEY_SIZE      16    // a #name or Public channel's secret, and a 16-byte private key
-#define CHANNEL_KEY_MAX_SIZE  32    // a 32-byte private key
+#define CHANNEL_KEY_SIZE      16    // a channel's secret: a #name or Public channel's, or a private channel's key
 
 // the Public channel's well-known secret
 static const uint8_t CHANNEL_PUBLIC_KEY[CHANNEL_KEY_SIZE] = {
@@ -31,14 +30,6 @@ static inline void channelSecretFromName(const char* name, int len, uint8_t* sec
   } else {
     memcpy(secret, CHANNEL_PUBLIC_KEY, CHANNEL_KEY_SIZE);
   }
-}
-
-// The length of a secret kept in CHANNEL_KEY_MAX_SIZE bytes: 16 if its second half is zero, else 32
-static inline int channelSecretLength(const uint8_t* secret) {
-  for (int i = CHANNEL_KEY_SIZE; i < CHANNEL_KEY_MAX_SIZE; i++) {
-    if (secret[i] != 0) return CHANNEL_KEY_MAX_SIZE;
-  }
-  return CHANNEL_KEY_SIZE;
 }
 
 // The channel hash of a 'len'-byte secret: sha256(secret)[0]

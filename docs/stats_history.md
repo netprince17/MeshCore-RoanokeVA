@@ -21,10 +21,11 @@ Per slot:
 | forced | sends forced out after the channel stayed busy for 4 s |
 | holds | times sending was held back because the airtime budget (`set dutycycle`) was used up, one per hold until the next send |
 | looped | packets dropped by loop detection (`loop.detect`) |
+| pool empty | received packets dropped because none of the 32 pool packets was free to hold them (the pool is shared by packets waiting their rx delay, relays waiting to be sent, backup hold-offs and direct resends). Above 0 means the repeater is losing packets under load |
 | skipped | relays skipped in [repeater backup mode](backup_repeater.md), because a primary relayed the packet |
 | sent | relays sent in repeater backup mode, because no primary was heard relaying the packet |
 
-Counts top out at 65535 per slot (255 for looped and the send queue). 
+Counts top out at 65535 per slot (255 for looped, pool empty and the send queue). 
 
 ## CLI
 
@@ -50,7 +51,7 @@ hist: 125m
 
 **`stats all`**: the same, over every slot there is (as much as the summary's `hist` line says; the same as `stats +1440`).
 
-**`stats csv`** (serial console only): every slot as CSV, oldest first, for a spreadsheet: a header line, then one line per slot. `min_ago` is how many minutes ago the slot ended (5 = the newest, as `stats <minutes>`); `nf_dbm` and `bat_mv` are empty if the slot had no reading. Columns: `min_ago, rx_pkts, tx_pkts, air_rx_pct, air_tx_pct, nf_dbm, bat_mv, fw_drops, rx_errors, flood_dups, send_queue, tx_deferred, tx_forced, tx_holds, looped, backup_skipped, backup_sent`.
+**`stats csv`** (serial console only): every slot as CSV, oldest first, for a spreadsheet: a header line, then one line per slot. `min_ago` is how many minutes ago the slot ended (5 = the newest, as `stats <minutes>`); `nf_dbm` and `bat_mv` are empty if the slot had no reading. Columns: `min_ago, rx_pkts, tx_pkts, air_rx_pct, air_tx_pct, nf_dbm, bat_mv, fw_drops, rx_errors, flood_dups, send_queue, tx_deferred, tx_forced, tx_holds, looped, backup_skipped, backup_sent, pool_empty`.
 
 ```
 rx: 210p
@@ -61,7 +62,7 @@ bat: 4.05V
 fw/err/dup: 37/5/88
 sq: 6
 dfr/frc/hld: 12/0/0
-lp: 1
+lp/pe: 1/0
 skp/snt: 0/0
 ```
 
@@ -78,7 +79,7 @@ Replies are cut off at 160 characters; only extreme 24 h totals could reach that
 | `dfr` | sends deferred |
 | `frc` | sends forced |
 | `hld` | duty cycle holds |
-| `lp` | looped packets dropped |
+| `lp` / `pe` | looped packets dropped / received packets dropped, pool empty |
 | `skp` / `snt` | relays skipped for a primary / sent because no primary relayed them (repeater backup mode) |
 
 ## Files
@@ -87,4 +88,4 @@ Replies are cut off at 160 characters; only extreme 24 h totals could reach that
 |---|---|
 | `examples/simple_repeater/StatsHistory.h` | the history, and the `stats` replies |
 | `examples/simple_repeater/MyMesh.cpp` | feeds it (`loop()`, `logRx()`, `logTx()`, loop detection, firewall) and the `stats` command |
-| `src/Dispatcher.h` / `.cpp` | `logTxDeferred()`, `logTxForced()` and `logTxBudgetHold()` hooks |
+| `src/Dispatcher.h` / `.cpp` | `logTxDeferred()`, `logTxForced()`, `logTxBudgetHold()` and `logRxPoolEmpty()` hooks |

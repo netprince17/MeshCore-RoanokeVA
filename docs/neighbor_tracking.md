@@ -21,8 +21,8 @@ neighbor: a count, the SNR and RSSI average, and when it was last heard.
 | `nbr ping<p>` | Page `p` of the neighbors pinged, most pings answered first, 3 per page, `...` if there are more. |
 | `nbr clear` | Forget every count, the ping counts too (so neighbors that had `nbr.ping.max` pings are pinged again). |
 | `ping <hash>` | Ping one neighbor now (1-4 bytes of hex; a 3-byte hash is pinged as its first 2 bytes, unless it matches exactly one full key). The reply is the result, when it's in. |
-| `set nbr.ping.interval <min>` | Minutes between pings, 1-60. 0: off (the default). |
-| `set nbr.ping.max <n>` | Pings sent to each neighbor before it's done, 1-255. Default 32. See [Pings](#pings). |
+| `set nbr.ping.interval <min>` | Minutes between pings, 1-255. 0: off (the default). |
+| `set nbr.ping.max <n>` | Pings sent to each neighbor before it's done, 1-32. Default 8. See [Pings](#pings). |
 | `get nbr` | The settings. |
 
 The counts are RAM only, kept since boot or the last `nbr clear`. The setting is saved (`/nbr_v1`) and is part of
@@ -36,7 +36,7 @@ nbr
 
 nbr A7
   A7: 5120 pkts, snr 6.2, rssi -87, heard 42s ago (seen as A73C)
-  ping 94/96 ok, their snr 5.1, last 3m ago
+  ping 8/8 ok, their snr 5.1, last 3m ago
 
 nbr show1
   A7 5120 6.2 -87 42s
@@ -53,12 +53,12 @@ nbr sum1
   ...
 
 nbr ping
-  nbr ping: every 5m, max 32, 14 targets, cycle 1h10m; 412/430 ok
+  nbr ping: every 5m, max 8, 14 targets, cycle 1h10m; 98/104 ok
 
 nbr ping1
-  A7 94/96 (98%) 5.1 3m
-  3F 61/96 (64%) -4.0 7m
-  B1* 0/12 (0%) - -
+  A7 8/8 (100%) 5.1 3m
+  3F 5/8 (63%) -4.0 7m
+  B1* 0/8 (0%) - -
   ...
 
 ping 036c
@@ -69,12 +69,12 @@ ping 3f
 
 nbr show
   nbr: 14 heard (2 shared), 18234 pkts in 3d4h; no path 2210, direct 5120
-  nbr ping: every 5m, max 32, 14 targets, cycle 1h10m; 412/430 ok
+  nbr ping: every 5m, max 8, 14 targets, cycle 1h10m; 98/104 ok
   hash          pkts    snr   rssi   heard        ping their snr
-  A7            5120    6.2    -87     42s       94/96       5.1
-  3F            2210   -1.5   -112      3m       61/96      -4.0
-  B1*            402      -      -     15m        0/12         -
-  E0             117   10.4    -64      1h       14/14       9.9
+  A7            5120    6.2    -87     42s         8/8       5.1
+  3F            2210   -1.5   -112      3m         5/8      -4.0
+  B1*            402      -      -     15m         0/8         -
+  E0             117   10.4    -64      1h         7/7       9.9
   52=             12  -11.0   -121      6h           -         -
   * shared: 2 or more neighbors have this first byte
   = our first byte: another node shares our hash
@@ -163,15 +163,15 @@ link stands out.
 - **Who is pinged:** entries heard within the last 24 hours, in hash order. Each neighbor is pinged once per cycle:
   with 14 neighbors and 5 minutes, each one every 70 minutes. The airtime stays the same however many neighbors
   there are.
-- **`nbr.ping.max` pings each (default 32):** once a neighbor has been sent that many pings (answered or not), it
+- **`nbr.ping.max` pings each (default 8):** once a neighbor has been sent that many pings (answered or not), it
   isn't pinged again until `nbr clear` or a reboot. Its ping counts stay as they are, so they show its link as it was then (`last` shows how
   long ago). The cycle gets shorter as neighbors finish, and the pings stop once every neighbor is done. An
   entry with several full keys shares its pings between them. `ping <hash>` isn't limited, and isn't counted.
-  `nbr ping` shows the limit and how many targets are done: `max 32, 14 targets (5 done)` (the done count only
+  `nbr ping` shows the limit and how many targets are done: `max 8, 14 targets (5 done)` (the done count only
   when some are). Lowering `nbr.ping.max` makes neighbors already at or over it done straight away, their counts
-  kept; raising it pings them again up to the new limit, with no `nbr clear` needed. 32 pings give the answered %
-  to within about 10% on a typical link; at 5 minutes with 14 neighbors they take about 1.5 days. 255 is the most the
-  counts hold.
+  kept; raising it pings them again up to the new limit, with no `nbr clear` needed. 8 pings give the answered %
+  to within about 15% on a typical link, and a fair average of their SNR; at 5 minutes with 14 neighbors they take
+  about 9 hours. 32 pings narrow it to about 10%, taking about 1.5 days, and are the most allowed.
 - **The route hash:** a 4-byte hash from the neighbor's full key, when the stock neighbor table has it (zero-hop
   adverts, or `discover.neighbors` run by hand); each full key for an entry gets its own turn. Without one, the
   entry's own hash: 2 bytes if seen, else 1. The repeater doesn't send `discover.neighbors` itself.

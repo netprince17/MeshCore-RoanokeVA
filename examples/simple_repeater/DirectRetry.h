@@ -42,12 +42,12 @@
 
 #define DIRECT_FILE          "/direct_v1"   // saved settings: one 'set' line each ("direct.mode 1")
 #define DIRECT_SLOTS         8         // packets watched at once (each keeps a copy, for a resend)
-#define DIRECT_NEXT_HOPS     16        // next hops and last hop destinations counted (findNextHop())
+#define DIRECT_NEXT_HOPS     64        // next hops and last hop destinations counted (findNextHop())
 #define DIRECT_PAGE_ENTRIES  4         // next hops per 'direct show<p>' page (fits one reply)
 #define DIRECT_PAGES         ((DIRECT_NEXT_HOPS + DIRECT_PAGE_ENTRIES - 1) / DIRECT_PAGE_ENTRIES)
 #define DIRECT_MAX_RETRIES   3         // direct.retries at most
 #define DIRECT_MAX_MARGIN    10000     // direct.margin at most (ms)
-#define DIRECT_MAX_CONFIRMED 1440      // direct.confirmed.timeout at most (minutes)
+#define DIRECT_MAX_CONFIRMED 4320      // direct.confirmed.timeout at most (minutes, 72 hours)
 #define DIRECT_LATE_MILLIS   5000      // after the deadline, the next hop heard within this still counts, as late
 #define DIRECT_ACK_WAIT      300       // added for ACKs: the next hop waits 300 ms per ACK copy still to come
 #define DIRECT_CONFIRMED     8         // packets recently confirmed, remembered so a second send isn't watched
@@ -60,8 +60,9 @@
 #define DIRECT_ACK_MIN       150       // a last hop TXT_MSG's ACK is heard this long after one of our sends, or more:
                                        // the destination waits 200 ms (TXT_ACK_DELAY), then the ACK's airtime
 #define DIRECT_ACK_MAX       2000      // and until the deadline, or this long if later (a busy destination)
-#define DIRECT_LAST_REPLY_WAIT 1000    // added for a last hop TXT_MSG or REQ: a CLI reply comes 600 ms later and a
-                                       // RESPONSE 300 ms later, and either can be long
+#define DIRECT_LAST_REPLY_WAIT 1000    // added for a last hop TXT_MSG, REQ or ANON_REQ: a CLI reply comes 600 ms
+                                       // later, a RESPONSE 300 ms later (a login's after the shared key is worked
+                                       // out), and either can be long
 
 #define DIRECT_MODE_OFF      0
 #define DIRECT_MODE_COUNT    1
@@ -244,8 +245,7 @@ public:
     s->sent_at = s->first_sent_at = now;
     uint32_t wait = (uint32_t)(airtime_ms * 5 * delay_factor) + airtime_ms + _s.margin_ms;
     if (pkt->getPayloadType() == PAYLOAD_TYPE_ACK && extra_acks > 0) wait += DIRECT_ACK_WAIT;
-    uint8_t type = pkt->getPayloadType();
-    if (kind == LAST_HOP && (type == PAYLOAD_TYPE_TXT_MSG || type == PAYLOAD_TYPE_REQ)) wait += DIRECT_LAST_REPLY_WAIT;
+    if (kind == LAST_HOP) wait += DIRECT_LAST_REPLY_WAIT;   // TXT_MSG, REQ and ANON_REQ: the reply comes later
     s->wait_ms = wait > DIRECT_MAX_WAIT ? DIRECT_MAX_WAIT : wait;
     s->deadline = now + s->wait_ms;
     s->progress = progress;
@@ -870,17 +870,18 @@ private:
     return k;
   }
 
-  // true if 'config' starts with "direct."
+  // true if 'config' starts with "direct.", except the stock "direct.txdelay" (the shared CLI's)
   static bool isOurs(const char* config) {
     while (*config == ' ') config++;
+    if (memcmp(config, "direct.txdelay", 14) == 0 && (config[14] == 0 || config[14] == ' ')) return false;
     return memcmp(config, "direct.", 7) == 0;
   }
 
   void setDefaults() {
     _s.mode = DIRECT_MODE_RESEND;
     _s.retries = 2;
-    _s.margin_ms = 500;
-    _s.confirmed_min = 60;
+    _s.margin_ms = 400;
+    _s.confirmed_min = 1440;   // 24 hours
   }
 
   // Sets one setting from "<key> <value>". 'from_cli': trailing spaces are trimmed. Returns nullptr, or an error.

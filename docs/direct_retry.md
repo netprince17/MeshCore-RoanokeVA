@@ -23,13 +23,13 @@ destination's reply instead, or sends packets that get no reply twice (see [The 
 |---|---|
 | `direct` | The mode and the counts in all. |
 | `direct show` | Every next hop (and last hop destination), most packets tracked first. Serial console only. |
-| `direct show<p>` | Page `p` (1-4) of that table, 4 next hops per page. |
+| `direct show<p>` | Page `p` (1-16) of that table, 4 next hops per page. |
 | `direct lasthop` | The last hop counts. |
 | `direct clear` | Forget every count and the packets being watched. |
 | `set direct.mode 0\|1\|2` | Default 2. |
 | `set direct.retries 1-3` | Resends per packet in mode 2. Default 2. |
-| `set direct.margin <ms>` | Added to every deadline, 0-10000. Default 500. |
-| `set direct.confirmed.timeout <min>` | A next hop gets resends only if it relayed one of our packets within this many minutes, and a last hop destination only if it replied to one, 0-1440. 0: no check. Default 60. See [Confirmed next hops](#confirmed-next-hops). |
+| `set direct.margin <ms>` | Added to every deadline, 0-10000. Default 400. |
+| `set direct.confirmed.timeout <min>` | A next hop gets resends only if it relayed one of our packets within this many minutes, and a last hop destination only if it replied to one, 0-4320 (72 hours). 0: no check. Default 1440 (24 hours). See [Confirmed next hops](#confirmed-next-hops). |
 | `get direct` | All the settings. |
 
 The settings are saved (`/direct_v1`) and are part of `config show`. The counts are RAM only, cleared at reboot.
@@ -107,15 +107,15 @@ The pages are in the same order as `direct show`, most packets tracked first, so
   up on the trace (other resends wait up to 30 s). A trace that completes after a resend shows the SNR of the copy
   that got through: the trace no longer proves every hop worked the first time. `direct show` on the repeater
   shows the resends.
-- **The next hop counts.** Up to 16 next hops, keyed by the next hop's hash as it is on the path (1-3 bytes).
+- **The next hop counts.** Up to 64 next hops, keyed by the next hop's hash as it is on the path (1-3 bytes).
   Repeaters that share a hash share an entry. Last hop destinations are in the same table (see
-  [The last hop](#the-last-hop)). When all 16 are in use, a new next hop takes the entry that isn't confirmed and
+  [The last hop](#the-last-hop)). When all 64 are in use, a new next hop takes the entry that isn't confirmed and
   was sent to longest ago (see below).
 
 ## Confirmed next hops
 
 A next hop is **confirmed** while it has been heard relaying one of our packets (ok, retried or late) within the last
-`direct.confirmed.timeout` minutes (default 60). Only a confirmed next hop gets resends; others are still watched
+`direct.confirmed.timeout` minutes (default 1440, 24 hours). Only a confirmed next hop gets resends; others are still watched
 and counted, and `unconfirmed` counts the resends not made.
 
 - **Why.** Without it, anyone could send direct-routed packets naming us and then a made-up next hop: nothing ever
@@ -125,10 +125,10 @@ and counted, and `unconfirmed` counts the resends not made.
 - **New next hops.** A next hop we haven't heard relaying yet gets no resends until one of its packets gets through.
   After a reboot every next hop starts this way (the counts are RAM only), and so does one that was quiet for longer
   than the timeout.
-- **The table.** When all 16 entries are in use, a new next hop takes an entry that isn't confirmed, the one sent
-  to longest ago. Made-up next hops only replace each other, never a next hop relaying for us. If all 16 are
+- **The table.** When all 64 entries are in use, a new next hop takes an entry that isn't confirmed, the one sent
+  to longest ago. Made-up next hops only replace each other, never a next hop relaying for us. If all 64 are
   confirmed, the new next hop gets no entry (it's in the counts in all only, and gets no resends) until one isn't.
-  On a repeater relaying to more than 16 next hops within the timeout, lower the timeout.
+  On a repeater relaying to more than 64 next hops within the timeout, lower the timeout.
 - **0** turns the check off: every next hop gets resends, and a new one takes the entry sent to longest ago.
 - **Last hop** packets work the same way, with the destination's reply in place of a relay (see
   [Confirmed destinations](#confirmed-destinations)). Copies aren't affected.
@@ -140,7 +140,7 @@ instead of listening for a relay:
 
 | Packet | What happens |
 |---|---|
-| `TXT_MSG`, `REQ`, `ANON_REQ` (login) | Watched for the destination's reply, with the same deadline, resends (`direct.retries`, only to a [confirmed destination](#confirmed-destinations)) and counts as other packets. A `TXT_MSG`'s or `REQ`'s deadline gets 1 s more: a repeater's CLI reply comes 600 ms after the command and a `RESPONSE` 300 ms after the request, and either can be long. |
+| `TXT_MSG`, `REQ`, `ANON_REQ` (login) | Watched for the destination's reply, with the same deadline, resends (`direct.retries`, only to a [confirmed destination](#confirmed-destinations)) and counts as other packets. Their deadline gets 1 s more: a repeater's CLI reply comes 600 ms after the command and a `RESPONSE` 300 ms after the request (or the login, once the destination has worked out the shared key), and either can be long. |
 | `RESPONSE`, `PATH` | Nothing replies to them. In mode 2 they're sent once more at the deadline: a copy. |
 | Our own `TXT_MSG` | A CLI reply, which isn't ACKed: copied like a `RESPONSE`. |
 | `ACK` | With `multi_ack 0`, copied like a `RESPONSE`. With `multi_ack 1` it's left alone: that already sends it twice. |
@@ -221,4 +221,5 @@ These counts aren't in the `direct` counts. Each destination's own counts are in
   packets.
 - **Resends take time.** With 2-3 retries the last resend can be several seconds after the first send. On a long path
   that can reach the sender's own ACK timeout, so the sender may resend as well.
-- **RAM.** About 3 KB: 8 watched packets (each keeps a copy of the packet for a resend) and the next hop counts.
+- **RAM.** About 6 KB: 8 watched packets (each keeps a copy of the packet for a resend, about 2.7 KB) and the 64
+  next hop counts (3 KB).

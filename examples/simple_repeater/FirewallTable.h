@@ -9,6 +9,7 @@
 #include "PacketTracking.h"
 #include "RoutePolicy.h"
 #include "HopPolicy.h"
+#include "HopDistance.h"
 #include "ChannelPolicy.h"
 #include "ChannelKey.h"
 #include "EmergencyComms.h"
@@ -32,7 +33,8 @@
 #endif
 
 // Firewall rules: decide which received flood packets are forwarded (MyMesh::allowPacketForward()).
-// Loaded at boot from FIREWALL_FILE, or FIREWALL_DEFAULT_RULES if nothing is saved.
+// Loaded at boot from FIREWALL_FILE, or FIREWALL_DEFAULT_RULES if nothing is saved. A rule's hop count (hp) can use
+// the hop distance settings fw.d1 - fw.d3 (HopDistance.h), saved in the same file.
 
 #ifndef FIREWALL_MAX_RULES
   #define FIREWALL_MAX_RULES    32
@@ -84,7 +86,8 @@
 #define FIREWALL_CHANNEL_NAME_LEN   31    // as long as a companion's channel names (ChannelDetails::name)
 #define FIREWALL_CHANNEL_KEY_SIZE   CHANNEL_KEY_SIZE   // a channel's secret: sha256 of a #name's text, first 16 bytes
 
-#define FIREWALL_FILE  "/fw_rules_v1"   // saved rules: one "<n> - <config>" line per rule (a new format: _v2)
+#define FIREWALL_FILE  "/fw_rules_v1"   // saved rules: "set fw.d<1-3> <hops>" lines, then one "<n> - <config>"
+                                        // line per rule (a new format: _v2)
 
 // CLI (handleCommand())
 #define FIREWALL_PAGE_SLOTS    6     // slots per 'fw show<p>' page (more don't fit a reply with large match counts)
@@ -101,59 +104,61 @@
   #define FIREWALL_HELP_LOG_CPU  "|log<p> [<n>]"
   #define FIREWALL_HELP_CLEAR    "fw senders|log clear"
 #endif
-#define FIREWALL_HELP  "fw [<n> [-] [k:v|k]]|show<p>|senders<p>" FIREWALL_HELP_LOG_CPU \
+#define FIREWALL_HELP  "fw [<n>|<name> [-] [k:v|k]]|show<p>|senders<p>" FIREWALL_HELP_LOG_CPU \
                        "|insert <n>|collapse <n>|clear|setdefault|save|reload|unsave\n" FIREWALL_HELP_CLEAR
 
 // Default rules (loadDefaults(), when none are saved, or 'fw setdefault'): set() configs, into slots 0, 1, 2...
 // "" leaves its slot empty; nullptr ends the list.
 static const char* const FIREWALL_DEFAULT_RULES[] = {
+
+  // emcom 1+, drop adverts and bot channels further than d3 (10) hops away
+  "nm:emadv      pt:adv     hp:>d3                                  ac:drop em:1",
+  "nm:emch1      pt:grptxt            ch:#wardriving                ac:drop em:1",
+  "nm:emch2      pt:grptxt  hp:>d3    ch:#test                      ac:drop em:1",
+  "nm:emch3      pt:grptxt  hp:>d3    ch:#testing                   ac:drop em:1",
+  "nm:emch4      pt:grptxt  hp:>d3    ch:#bot                       ac:drop em:1",
+
+  // emcom 2+, drop all packets further than d3 (10) hops away
+  "nm:emhops3             hp:>d3                                    ac:drop em:2",
+
+  // emcom 3+, drop messages to channels not in the channel policy table
+  "nm:emchpol                         !tl:chanpol                   ac:drop em:3",
+
+  // emcom 4+, drop all packets further than d2 (7) hops away
+  "nm:emhops2             hp:>d2                                    ac:drop em:4",
+
+  // emcom 5+, drop all packets further than d1 (4) hops away
+  "nm:emhops1             hp:>d1                                    ac:drop em:5",
+
   // check for blocked routes first
   "nm:routepol                        tl:routepol                   ac:drop",
 
   // drop packets over the hop policy's limits
   "nm:hoppol                          tl:hoppol                     ac:drop",
 
-  // track and restrict advertisements
-  "nm:advlm1   pt:adv     hp:0-4      tl:sendtrk       lb:15 lr:30m ac:drop",
-  "nm:advlm2   pt:adv     hp:5-8      tl:sendtrk       lb:15 lr:60m ac:drop",
-  "nm:advlm3   pt:adv     hp:9-63     tl:sendtrk       lb:1  lr:3d  ac:drop",
+  // track and restrict advertisements: within d1 (4) hops, within d2 (7), and further
+  "nm:advlm1   pt:adv     hp:0-d1     tl:sendtrk       lb:15 lr:30m ac:drop",
+  "nm:advlm2   pt:adv     hp:d1+-d2   tl:sendtrk       lb:15 lr:60m ac:drop",
+  "nm:advlm3   pt:adv     hp:>d2      tl:sendtrk       lb:1  lr:3d  ac:drop",
 
-  // track and restrict flooded anonymous requests
-  "nm:anrqlm1  pt:anonreq hp:0-4      tl:sendtrk       lb:30 lr:30m ac:drop",
-  "nm:anrqlm2  pt:anonreq hp:5-8      tl:sendtrk       lb:30 lr:60m ac:drop",
+  // track and restrict flooded anonymous requests: within d1 (4) hops, and within d2 (7)
+  "nm:anrqlm1  pt:anonreq hp:0-d1     tl:sendtrk       lb:30 lr:30m ac:drop",
+  "nm:anrqlm2  pt:anonreq hp:d1+-d2   tl:sendtrk       lb:30 lr:60m ac:drop",
 
-  // track and restrict flooded requests
-  "nm:reqlm1   pt:req     hp:0-4      tl:sendtrk       lb:30 lr:30m ac:drop",
-  "nm:reqlm2   pt:req     hp:5-8      tl:sendtrk       lb:30 lr:60m ac:drop",
-
-  // track and restrict flooded responses (later maybe, these are sent from room/repeaters)
-  //"nm:rsplm1   pt:resp    hp:0-4      tl:sendtrk       lb:15 lr:30m ac:drop",
-  //"nm:rsplm2   pt:resp    hp:5-12      tl:sendtrk       lb:15 lr:60m ac:drop",
-
-  // track and restrict flooded txts (later maybe, these are sent from room/repeaters)
-  //"nm:txtlm1   pt:txt     hp:0-4      tl:sendtrk       lb:15 lr:30m ac:drop",
-  //"nm:txtlm2   pt:txt     hp:5-12      tl:sendtrk       lb:15 lr:60m ac:drop",
-
-  // track and restrict flooded paths (later maybe, these are sent from room/repeaters)
-  //"nm:pthlm1   pt:path    hp:0-4      tl:sendtrk       lb:15 lr:30m ac:drop",
-  //"nm:pthlm2   pt:path    hp:5-12      tl:sendtrk       lb:15 lr:60m ac:drop",
-
-  // during emcom 2+, drop all packets further than 10 hops away
-  "nm:emmaxhop            hp:11-63                                  ac:drop em:2",
-
-  // during emcom 1+, drop messages to channels not in the channel policy table
-  "nm:emchapol                        !tl:chanpol                   ac:drop em:1",
+  // track and restrict flooded requests: within d1 (4) hops, and within d2 (7)
+  "nm:reqlm1   pt:req     hp:0-d1     tl:sendtrk       lb:30 lr:30m ac:drop",
+  "nm:reqlm2   pt:req     hp:d1+-d2   tl:sendtrk       lb:30 lr:60m ac:drop",
 
   // wardriving should be stopped locally
   "nm:wrdrvlm  pt:grptxt  hp:3-63 ch:#wardriving                    ac:drop",
 
-  // limit distant messages to each channel, prioritize local messages
-  "nm:chanlm1             hp:0-8      tl:chantrk       lb:8  lr:15s ac:fwd",
-  "nm:chanlm2             hp:9-63     tl:chantrk       lb:6  lr:15s ac:drop",
+  // limit distant messages to each channel (further than d2 (7) hops), prioritize local messages
+  "nm:chanlm1             hp:0-d2     tl:chantrk       lb:8  lr:15s ac:fwd",
+  "nm:chanlm2             hp:>d2      tl:chantrk       lb:6  lr:15s ac:drop",
 
-  // total cap on distant tracking tables (chantrk and sendtrk can be abused)
-  "nm:chandos1 pt:grptxt  hp:9-63     tl:pkttrk        ls:0 lb:10 lr:6s ac:drop",
-  "nm:senddos1 pt:adv     hp:9-63     tl:pkttrk        ls:1 lb:8  lr:5s ac:drop",
+  // total cap on distant tracking tables, further than d2 (7) hops (chantrk and sendtrk can be abused)
+  "nm:chandos1 pt:grptxt  hp:>d2      tl:pkttrk        ls:0 lb:10 lr:6s ac:drop",
+  "nm:senddos1 pt:adv     hp:>d2      tl:pkttrk        ls:1 lb:8  lr:5s ac:drop",
 
   // accept remaining traffic
   "nm:acptfld  rt:flood                                             ac:fwd",
@@ -214,6 +219,7 @@ class FirewallTable : private TableCli {
   PacketTracking<PACKET_TRACKING_SLOTS> _packets;   // numbered allowances, for rules with FIREWALL_LOOKUP_PACKET_TRACKING
   RoutePolicy _route_policy;                 // repeater routes, for rules with FIREWALL_LOOKUP_ROUTE_POLICY
   HopPolicy _hop_policy;                     // hop limits per packet property, for rules with FIREWALL_LOOKUP_HOP_POLICY
+  HopDistance _dist;                         // the hop distance settings, fw.d1 - fw.d3 (rules' hp, hoppol limits)
   ChannelPolicy _channel_policy;             // listed channels, for rules with FIREWALL_LOOKUP_CHANNEL_POLICY
   FirewallLog _log;                          // recently dropped packets ('fw log')
 #if FIREWALL_CPU_ENABLED
@@ -228,6 +234,7 @@ class FirewallTable : private TableCli {
 public:
   FirewallTable(): _rules(), _channel_names(), _fs(nullptr), _regions(nullptr), _unknown_region(false), _skipped(0) {
     _skipped_note[0] = 0;
+    _hop_policy.setDistances(&_dist);
   }   // _rules() zero-fills: every slot starts empty
 
   // At boot: loads the saved rules, route policy and hop policy, or the defaults of any not saved (or that fail
@@ -249,7 +256,8 @@ public:
     }
   }
 
-  // Saves the rules to FIREWALL_FILE (not the match counts). Returns the number saved, or -1 if it failed.
+  // Saves the hop distance settings and the rules to FIREWALL_FILE (not the match counts). Returns the number of
+  // rules saved, or -1 if it failed.
   int save() {
     if (_fs == nullptr) return -1;
     File file = tableFileOpenWrite(_fs, FIREWALL_FILE);
@@ -257,6 +265,10 @@ public:
     char line[FIREWALL_COMMAND_MAX];
     int count = 0;
     bool ok = true;
+    for (int i = 0; i < HOP_DIST_COUNT && ok; i++) {
+      sprintf(line, "set fw.d%d %d", i + 1, _dist.get(i));
+      ok = tableFileWriteLine(file, line);
+    }
     for (int i = 0; i < FIREWALL_MAX_RULES && ok; i++) {
       if (getRule(i) == nullptr) continue;
       formatLine(i, line);
@@ -268,7 +280,8 @@ public:
     return count;
   }
 
-  // Replaces the rules with the saved ones. A rule whose region isn't in the region list is skipped (its slot left
+  // Replaces the hop distance settings (the defaults for any not saved) and the rules with the saved ones. A rule
+  // whose region isn't in the region list is skipped (its slot left
   // empty; counted in _skipped). If the file can't be read or another line fails, loads the defaults instead
   // (nothing changes if nothing is saved). Returns nullptr, or an error message.
   const char* load() {
@@ -283,6 +296,7 @@ public:
       return "can't open the saved rules";
     }
     clear();
+    _dist.setDefaults();
 
     char line[FIREWALL_COMMAND_MAX + 1];
     int line_number = 0;
@@ -298,6 +312,11 @@ public:
       const char* p = line;
       while (*p == ' ') p++;
       if (*p == 0) continue;   // blank line
+      if (memcmp(p, "set ", 4) == 0) {   // a hop distance setting, "set fw.d1 4"
+        fail = setDistance(&p[4]);
+        if (fail != nullptr) break;
+        continue;
+      }
       int number = parseSlotNumber(p);
       if (number < 0 || number >= FIREWALL_MAX_RULES) {
         fail = "bad rule number";
@@ -366,9 +385,16 @@ public:
           && failed(r->packet_type == packet_type, neg, FIREWALL_HAS_PACKET_TYPE)) continue;
 
       // hop count set: the rule only applies to packets whose hop count (repeaters passed) is in the rule's
-      // range, hop_min to hop_max
-      if ((r->param_set & FIREWALL_HAS_HOP_COUNT)
-          && failed(hop_count >= r->hop_min && hop_count <= r->hop_max, neg, FIREWALL_HAS_HOP_COUNT)) continue;
+      // range, hop_min to hop_max (a hop distance setting's hops now, for dN ends)
+      if (r->param_set & FIREWALL_HAS_HOP_COUNT) {
+        int lo = r->hop_min;
+        int hi = r->hop_max;
+        if ((r->hop_min | r->hop_max) & HOP_DIST_VAR) {
+          lo = _dist.resolve(r->hop_min);
+          hi = _dist.resolve(r->hop_max);
+        }
+        if (failed(hop_count >= lo && hop_count <= hi, neg, FIREWALL_HAS_HOP_COUNT)) continue;
+      }
 
       // route bytes set: the rule only applies to packets whose path uses that many bytes per hop (1, 2 or 3)
       if ((r->param_set & FIREWALL_HAS_ROUTE_BYTES)
@@ -472,7 +498,8 @@ public:
   // A rule needs a match/check field, and a new rule needs ac. lb / lr go with tl:sendtrk, chantrk or pkttrk
   // (both needed, and ls for pkttrk; lb x lr at most 32640 minutes for sendtrk). All or nothing. Returns nullptr,
   // or an error message. Keys and values:
-  //   nm:<name, 8>  pt:<type name|0-15>  hp:<N|A-B|<N|>N>  rb:<1-3>  rt:<tflood|flood|direct|tdirect|0-3>
+  //   nm:<name, 8>  pt:<type name|0-15>  hp:<N|A-B|<N|>N, N 0-63, dN or dN+>  rb:<1-3>
+  //   rt:<tflood|flood|direct|tdirect|0-3>
   //   ch:<hex|#name|public>  rg:<region name|*>  lb:<0-255>  lr:<N minutes | Ns | Nm | Nh | Nd>
   //   tl:<routepol|hoppol|chanpol|sendtrk|chantrk|pkttrk>  ls:<0-15>  ac:<drop|fwd>  en:<0|1, default 1>
   //   em:<1-8>
@@ -537,26 +564,26 @@ public:
         if (unset) {
           r.param_set &= ~FIREWALL_HAS_HOP_COUNT;
         } else {
-          // a path holds at most 63 hops: 64 is taken as 63 at the top of a range
-          const char* hp_err = "bad hp value, 0-63, A-B (B up to 64), <1-63 or >0-62";
+          // each N is a number, or a hop distance setting: dN its value, dN+ one more (HopDistance.h). A path holds
+          // at most 63 hops: 64 is taken as 63 at the top of a range. With a setting, a range may be empty for now
+          // (it matches nothing until the setting changes).
+          const char* hp_err = "bad hp value, N, A-B, <N or >N: N 0-63 (B up to 64), d1-d3 or d1+-d3+";
           const char* dash = (const char*)memchr(v, '-', v_len);
-          uint32_t lo, hi;
+          uint8_t lo, hi;
           if (v[0] == '<') {
-            if (!parseDecimal(v + 1, v_len - 1, 63, hi) || hi < 1) return hp_err;   // <0 would never match
+            if (!HopDistance::parse(v + 1, v_len - 1, 63, hi) || !HopDistance::shift(hi, -1)) return hp_err;   // <0 would never match
             lo = 0;
-            hi -= 1;
           } else if (v[0] == '>') {
-            if (!parseDecimal(v + 1, v_len - 1, 62, lo)) return hp_err;            // >63 would never match
-            lo += 1;
+            if (!HopDistance::parse(v + 1, v_len - 1, 63, lo) || !HopDistance::shift(lo, 1)) return hp_err;    // >63 would never match
             hi = 63;
           } else if (dash != nullptr) {
             int lo_len = dash - v;
-            if (!parseDecimal(v, lo_len, 63, lo) || !parseDecimal(dash + 1, v_len - lo_len - 1, 64, hi))
+            if (!HopDistance::parse(v, lo_len, 63, lo) || !HopDistance::parse(dash + 1, v_len - lo_len - 1, 64, hi))
               return hp_err;
-            if (hi > 63) hi = 63;
-            if (lo > hi) return hp_err;
+            if (!HopDistance::isVar(hi) && hi > 63) hi = 63;
+            if (!HopDistance::isVar(lo) && !HopDistance::isVar(hi) && lo > hi) return hp_err;
           } else {
-            if (!parseDecimal(v, v_len, 63, lo)) return hp_err;
+            if (!HopDistance::parse(v, v_len, 63, lo)) return hp_err;
             hi = lo;
           }
           r.hop_min = lo;
@@ -734,10 +761,11 @@ public:
     return nullptr;
   }
 
-  // Replaces all rules with FIREWALL_DEFAULT_RULES. A default rule that fails to parse is left empty (debug builds
-  // print why).
+  // Replaces all rules with FIREWALL_DEFAULT_RULES, and the hop distance settings with HOP_DIST_DEFAULTS. A default
+  // rule that fails to parse is left empty (debug builds print why).
   void loadDefaults() {
     clear();
+    _dist.setDefaults();
     for (int i = 0; i < FIREWALL_MAX_RULES && FIREWALL_DEFAULT_RULES[i] != nullptr; i++) {
       const char* err = set(i, true, FIREWALL_DEFAULT_RULES[i]);
       if (err != nullptr) MESH_DEBUG_PRINTLN("FirewallTable: default rule %d: %s, left empty", i, err);
@@ -818,10 +846,9 @@ public:
       if (name[0] != 0) return sprintf(dest, "%s", name);
       return sprintf(dest, "%d", r->packet_type);
     }
-    if (isKey(key, "hp")) {   // N, or a range A-B
+    if (isKey(key, "hp")) {   // N, or a range A-B (>dN / <dN for the setting ranges only they can write)
       if (!(r->param_set & FIREWALL_HAS_HOP_COUNT)) return -1;
-      if (r->hop_min == r->hop_max) return sprintf(dest, "%d", r->hop_min);
-      return sprintf(dest, "%d-%d", r->hop_min, r->hop_max);
+      return formatHops(r->hop_min, r->hop_max, dest);
     }
     if (isKey(key, "rb")) {
       if (!(r->param_set & FIREWALL_HAS_ROUTE_BYTES)) return -1;
@@ -940,7 +967,7 @@ public:
   }
 
   // Writes every rule as a command that recreates it ("fw <n> - <config>"), one per line, after a
-  // "set fw.enabled" line. For the serial console ('fw show'): too long for one reply.
+  // "set fw.enabled" line and the hop distance settings. For the serial console ('fw show'): too long for one reply.
   void printAll(Print& out, bool enabled) const {
     if (enabled) {
       out.print("set fw.enabled 1\n");
@@ -948,6 +975,10 @@ public:
       out.print("set fw.enabled 0\n");
     }
     char line[FIREWALL_COMMAND_MAX + 8];
+    for (int i = 0; i < HOP_DIST_COUNT; i++) {
+      sprintf(line, "set fw.d%d %d\n", i + 1, _dist.get(i));
+      out.print(line);
+    }
     for (int i = 0; i < FIREWALL_MAX_RULES; i++) {
       if (getRule(i) == nullptr) continue;
       formatLine(i, line);   // "<n> - <config>", as in the saved file
@@ -1131,6 +1162,41 @@ public:
     return true;
   }
 
+  // CLI 'set fw.d<1-3> <0-63>' and 'get fw.d<1-3>', the hop distance settings. Returns false if 'command' isn't
+  // one of these (the shared CLI has fw.enabled). A change applies at once, and is saved with the rules ('fw save').
+  // The reply names the rules whose hp now covers no hops (a setting moved past the range's other end).
+  bool handleSetting(const char* command, char* reply) {
+    bool is_set = memcmp(command, "set ", 4) == 0;
+    if (!is_set && memcmp(command, "get ", 4) != 0) return false;
+    const char* key = &command[4];
+    while (*key == ' ') key++;
+    const char* end = key;
+    while (*end != 0 && *end != ' ') end++;
+    int index = HopDistance::settingIndex(key, end - key);
+    if (index < 0) return false;
+    if (!is_set) {
+      sprintf(reply, "> %d", _dist.get(index));
+      return true;
+    }
+    const char* err = setDistance(key);
+    if (err != nullptr) {
+      sprintf(reply, "Err - %s", err);
+      return true;
+    }
+    int n = sprintf(reply, "OK - not saved (fw save)");
+    int empty = 0;
+    for (int i = 0; i < FIREWALL_MAX_RULES; i++) {
+      const FirewallRule* r = getRule(i);
+      if (r == nullptr || !(r->param_set & FIREWALL_HAS_HOP_COUNT)) continue;
+      int lo, hi;
+      if (hopRange(r, lo, hi)) continue;
+      n += sprintf(&reply[n], "%s%d", empty == 0 ? ", rules " : ",", i);
+      empty++;
+    }
+    if (empty > 0) sprintf(&reply[n], " match no hops");
+    return true;
+  }
+
   // CLI 'fw' ('command' is the text after "fw"). Replies, except show pages, can be pasted back as commands.
   // 'enabled': the fw.enabled setting, shown by the slot list and show pages.
   //   fw                     slots in use, eg. "0,1,2" (then " (firewall off)" if it's off)
@@ -1140,7 +1206,11 @@ public:
   //                          "slot name match_count [en:0] [em:N|!em:N]" lines (en:0: disabled)
   //   fw <n>                 rule n, eg. "nm:advlm1 pt:adv ac:fwd", "-" if empty (the same as 'fw <n> show')
   //   fw <n> <words>         key:value sets a field, key shows it, show the whole rule, - clears the slot
-  //                          first. All or nothing. Replies the shown values, or "OK".
+  //                          first. All or nothing. Replies the shown values, or "OK". An hp with a hop distance
+  //                          setting shows its hops now too, eg. "hp:>d2 (8-63)".
+  //   fw <name> [<words>]    the same for the rule with that name (a word that isn't a number or a command),
+  //                          refused if no rule or more than one has it. Replies "OK - rule <n>" for sets, and
+  //                          '-' then fields keeps the name unless nm is given.
   //   fw insert <n>          opens slot n, moving rules down to the next empty slot
   //   fw collapse <n>        removes empty slot n, moving all later slots up
   //   fw clear | setdefault | save | reload   (setdefault isn't saved until 'fw save')
@@ -1200,7 +1270,7 @@ public:
 
     } else if (strcmp(command, "setdefault") == 0) {
       loadDefaults();
-      sprintf(reply, "OK - %d default rules loaded, not saved", getCount());
+      sprintf(reply, "OK - %d default rules and fw.d1-3 loaded, not saved", getCount());
 
     } else if (strcmp(command, "save") == 0) {
       int count = save();
@@ -1223,7 +1293,7 @@ public:
         if (_skipped > 0) sprintf(&reply[n], ", %d skipped (%s)", _skipped, _skipped_note);
       }
 
-    } else if (memcmp(command, "senders", 7) == 0) {   // the sender tracking table, per sendtrk rule
+    } else if (isPagedCommand(command, "senders")) {   // the sender tracking table, per sendtrk rule
       const char* p = &command[7];
       if (*p == 0) {   // the whole table: serial console only, printed by MyMesh
         strcpy(reply, "Err - fw senders: serial console only, use fw senders<p>");
@@ -1245,7 +1315,7 @@ public:
       }
       formatSenders(page, uptime_millis, reply);
 
-    } else if (memcmp(command, "cpu", 3) == 0) {   // CPU time per rule
+    } else if (isPagedCommand(command, "cpu")) {   // CPU time per rule
 #if FIREWALL_CPU_ENABLED
       const char* p = &command[3];
       if (*p == 0) {   // the whole table: serial console only, printed by MyMesh
@@ -1266,7 +1336,7 @@ public:
       strcpy(reply, "Err - no fw cpu in this build");
 #endif
 
-    } else if (memcmp(command, "log", 3) == 0) {   // the firewall log: recently dropped packets
+    } else if (isPagedCommand(command, "log")) {   // the firewall log: recently dropped packets
       handleLogCommand(&command[3], reply, uptime_millis);
 
     } else if (strcmp(command, "unsave") == 0) {   // remove the saved rules, so the defaults load at boot
@@ -1278,7 +1348,7 @@ public:
         strcpy(reply, "OK - saved rules removed, defaults load at boot (or fw setdefault)");
       }
 
-    } else if (memcmp(command, "show", 4) == 0) {   // a page of slots
+    } else if (isPagedCommand(command, "show")) {   // a page of slots
       const char* p = &command[4];
       int page = parseSlotNumber(p);
       int first = (page - 1) * FIREWALL_PAGE_SLOTS;
@@ -1323,11 +1393,20 @@ public:
         }
       }
 
-    } else {   // one slot
+    } else {   // one slot, by number or by rule name
       const char* p = command;
       int number = parseSlotNumber(p);
-      if (number < 0 || number >= FIREWALL_MAX_RULES) {
-        sprintf(reply, "Err - use: fw [<0-%d> [-] [key:value|key ...]]|show<p>|insert <n>|collapse <n>|clear|setdefault|save|reload|unsave|senders<p>|log<p>",
+      bool by_name = false;
+      if (number < 0) {   // not a number: a rule name
+        const char* end = command;
+        while (*end != 0 && *end != ' ') end++;
+        number = findByName(command, end - command, reply);
+        if (number < 0) return;
+        by_name = true;
+        p = end;
+        while (*p == ' ') p++;
+      } else if (number >= FIREWALL_MAX_RULES) {
+        sprintf(reply, "Err - use: fw [<0-%d>|<name> [-] [key:value|key ...]]|show<p>|insert <n>|collapse <n>|clear|setdefault|save|reload|unsave|senders<p>|log<p>",
                 FIREWALL_MAX_RULES - 1);
         return;
       }
@@ -1372,6 +1451,20 @@ public:
       }
       config[config_len] = 0;
 
+      // rewriting a rule found by name ('-' then fields) keeps its name, unless the fields give a new one
+      if (by_name && reset && config_len > 0 && !hasNameField(config)) {
+        const char* name = getRule(number)->name;
+        int name_len = strlen(name);
+        if (config_len + name_len + 4 > FIREWALL_COMMAND_MAX) {
+          strcpy(reply, "Err - command too long");
+          return;
+        }
+        memmove(&config[name_len + 4], config, config_len + 1);
+        memcpy(config, "nm:", 3);
+        memcpy(&config[3], name, name_len);
+        config[name_len + 3] = ' ';
+      }
+
       if (reset || config_len > 0) {
         const char* err = set(number, reset, config);
         if (err != nullptr) {
@@ -1380,7 +1473,13 @@ public:
         }
       }
       if (!any_show) {
-        strcpy(reply, "OK");
+        if (!by_name) {
+          strcpy(reply, "OK");
+        } else if (reset && config_len == 0) {
+          sprintf(reply, "OK - rule %d cleared", number);
+        } else {
+          sprintf(reply, "OK - rule %d", number);
+        }
         return;
       }
 
@@ -1410,6 +1509,7 @@ public:
             item_len += sprintf(&item[item_len], "-");
           } else {
             item_len += v;
+            if (isKey(word, "hp")) item_len += formatHopsNow(r, &item[item_len]);   // eg. " (8-63)" for >d2
           }
         }
         if (n + 1 + item_len > TABLE_REPLY_MAX) {
@@ -1425,12 +1525,117 @@ public:
   }
 
 private:
+  // Sets a hop distance setting from "fw.d<1-3> <0-63>". Returns nullptr, or an error message.
+  const char* setDistance(const char* config) {
+    static char err[40];
+    while (*config == ' ') config++;
+    const char* end = config;
+    while (*end != 0 && *end != ' ') end++;
+    int index = HopDistance::settingIndex(config, end - config);
+    if (index < 0) return "unknown setting";
+    const char* v = end;
+    while (*v == ' ') v++;
+    uint32_t value;
+    if (!parseDecimal(v, strlen(v), HOP_DIST_MAX, value)) {
+      sprintf(err, "use: set fw.d%d <0-%d>", index + 1, HOP_DIST_MAX);
+      return err;
+    }
+    _dist.set(index, value);
+    return nullptr;
+  }
+
+  // The hops rule 'r''s hp range covers now, 'lo' to 'hi' (within 0-63). False if none: a hop distance setting has
+  // moved past the range's other end.
+  bool hopRange(const FirewallRule* r, int& lo, int& hi) const {
+    lo = _dist.resolve(r->hop_min);
+    hi = _dist.resolve(r->hop_max);
+    if (lo < 0) lo = 0;
+    if (hi > 63) hi = 63;
+    return lo <= hi;
+  }
+
+  // Writes an hp range as set() takes it: N, A-B, or >dN / >dN+ (dN+ / dN+ plus one to 63) and <dN (0 to dN less
+  // one), the forms only they can write; ranges of numbers as before. Returns the length.
+  static int formatHops(uint8_t lo, uint8_t hi, char* dest) {
+    if (HopDistance::isVar(lo) && hi == 63 && HopDistance::varOffset(lo) >= 1) {   // >dN, >dN+
+      uint8_t v = lo;
+      HopDistance::shift(v, -1);
+      dest[0] = '>';
+      return 1 + HopDistance::format(v, &dest[1]);
+    }
+    if (lo == 0 && HopDistance::isVar(hi) && HopDistance::varOffset(hi) == -1) {   // <dN
+      uint8_t v = hi;
+      HopDistance::shift(v, 1);
+      dest[0] = '<';
+      return 1 + HopDistance::format(v, &dest[1]);
+    }
+    int n = HopDistance::format(lo, dest);
+    if (lo == hi) return n;
+    dest[n++] = '-';
+    return n + HopDistance::format(hi, &dest[n]);
+  }
+
+  // For an hp with a hop distance setting: writes its hops now, " (8-63)", " (8)" or " (none)". Returns the length,
+  // 0 (nothing written) for an hp of numbers only.
+  int formatHopsNow(const FirewallRule* r, char* dest) const {
+    dest[0] = 0;
+    if (!((r->hop_min | r->hop_max) & HOP_DIST_VAR)) return 0;
+    int lo, hi;
+    if (!hopRange(r, lo, hi)) return sprintf(dest, " (none)");
+    if (lo == hi) return sprintf(dest, " (%d)", lo);
+    return sprintf(dest, " (%d-%d)", lo, hi);
+  }
+
   // handleCommand() helpers
 
   // true if 'command' is the word 'word', alone or followed by a space
   static bool isCommand(const char* command, const char* word) {
     int len = strlen(word);
     return memcmp(command, word, len) == 0 && (command[len] == 0 || command[len] == ' ');
+  }
+
+  // true if 'command' is the word 'word', alone or followed by a space or a page number (eg. "show2"), so a rule
+  // name that only starts with the word (eg. "logger") is taken as a name
+  static bool isPagedCommand(const char* command, const char* word) {
+    int len = strlen(word);
+    char c = command[len];
+    return memcmp(command, word, len) == 0 && (c == 0 || c == ' ' || (c >= '0' && c <= '9'));
+  }
+
+  // Finds the rule named by the first 'len' characters of 'name'. Returns its slot, or -1 with the error in 'reply'
+  // (no rule has that name, or more than one has: then the number is needed).
+  int findByName(const char* name, int len, char* reply) const {
+    int found = -1;
+    int count = 0;
+    for (int i = 0; i < FIREWALL_MAX_RULES; i++) {
+      const FirewallRule* r = getRule(i);
+      if (r == nullptr || (int)strlen(r->name) != len || memcmp(r->name, name, len) != 0) continue;
+      if (count == 0) found = i;
+      count++;
+    }
+    if (count == 1) return found;
+    if (len > FIREWALL_NAME_LEN) len = FIREWALL_NAME_LEN;   // longer names can't be in the table
+    if (count == 0) {
+      sprintf(reply, "Err - no rule named %.*s (help fw)", len, name);
+    } else {
+      int n = sprintf(reply, "Err - %.*s is in slots ", len, name);
+      int list = 0;
+      for (int i = 0; i < FIREWALL_MAX_RULES; i++) {
+        const FirewallRule* r = getRule(i);
+        if (r == nullptr || (int)strlen(r->name) != len || memcmp(r->name, name, len) != 0) continue;
+        list = addSlotToList(&reply[n], list, i);
+      }
+      strcpy(&reply[n + list], ", use the number");
+    }
+    return -1;
+  }
+
+  // true if a set() config has an nm field
+  static bool hasNameField(const char* config) {
+    for (const char* p = config; *p != 0; p++) {
+      if ((p == config || p[-1] == ' ') && memcmp(p, "nm:", 3) == 0) return true;
+    }
+    return false;
   }
 
   // true if rule 'r' checks the sender tracking table (tl:sendtrk)

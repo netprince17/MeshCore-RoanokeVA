@@ -165,6 +165,9 @@ protected:
   virtual void logTxDeferred() { }   // a send was put off, the channel was busy (one per retry)
   virtual void logTxForced() { }     // a send was forced, the channel stayed busy too long
   virtual void logTxBudgetHold() { } // a waiting send was held back, the airtime budget (duty cycle) is used up
+  virtual void logRxPoolEmpty() { }  // a received packet was dropped, no free packet to hold it
+  virtual bool isRecvDuplicate(const Packet* packet) { return false; }   // a flood-routed packet already handled:
+                                                                         // dropped instead of waiting its rx delay
   virtual const char* getLogDateTime() { return ""; }
 
   virtual float getAirtimeBudgetFactor() const;

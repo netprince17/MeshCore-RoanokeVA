@@ -22,7 +22,8 @@ our work is in the repeater firmware, `examples/simple_repeater/`.
   ChannelPolicy.h (`chanpol`), SenderTracking / PacketTracking / ChannelTracking (`tl:sendtrk` / `pkttrk` /
   `chantrk`). TableCli.h and TableFile.h are the shared CLI and file helpers, TableLookup.h the lookup result
   (match / no match / not handled, for `!tl:`); ChannelKey.h has the channel
-  secret, hash and MAC helpers shared by fw `ch:` and `chanpol`.
+  secret, hash and MAC helpers shared by fw `ch:` and `chanpol`. HopDistance.h has the hop distance settings
+  `fw.d1`-`fw.d3` (`dN` / `dN+` in `hp` and hoppol limits), saved in the firewall rules file.
 - StatsHistory.h: 5-minute slots for 24 hours, RAM only (`stats`).
 - Reports.h: `report` replies and alerts on the #repeaters channel (`reports.*`, `alerts.*`).
 - PrimaryRepeater.h: backup mode (`primary`).
@@ -44,11 +45,14 @@ our work is in the repeater firmware, `examples/simple_repeater/`.
   neighbor_tracking.md, emergency_comms.md.
 
 ## Changes to stock MeshCore (keep these minimal)
-- Dispatcher: the logTxDeferred / logTxForced / logTxBudgetHold hooks.
+- Dispatcher: the logTxDeferred / logTxForced / logTxBudgetHold / logRxPoolEmpty hooks, and isRecvDuplicate (a
+  flood-routed copy already seen is dropped on arrival, not after its rx delay). loop() checks for received packets
+  before the delayed inbound queue (Rx restarts right after a send), and a pool-empty receive sets ERR_EVENT_FULL.
+- Mesh: a TRACE stops gaining SNRs at 63 (64 would read as 2-byte hashes, 0 hops).
 - CommonCLI: the `firewall_enabled` pref (`fw_en`) and `set/get fw.enabled`.
 - MyMesh: wiring, the new commands, `region clear` (stock has only `region remove`), DEFAULT_REGION_DEF
   regions at boot, changed default settings.
-- main.cpp: serial backspace. platformio.ini: US preset. build.sh: `|| return 0`, no STM32 repeaters.
+- main.cpp: serial backspace. platformio.ini: US preset. variants/station_g3_esp32: the 16 MB partition table. build.sh: `|| return 0`, no STM32 repeaters.
   pr-build-check.yml: no STM32 repeaters.
 - New code goes in our own headers. Touch upstream files only to hook it up.
 

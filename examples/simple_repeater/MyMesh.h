@@ -168,6 +168,10 @@ protected:
   void logTxDeferred() override { stats_history.countTxDeferred(); }
   void logTxForced() override { stats_history.countTxForced(); }
   void logTxBudgetHold() override { stats_history.countTxBudgetHold(); }
+  void logRxPoolEmpty() override { stats_history.countPoolEmpty(); }
+  // a copy of a flood-routed packet already handled (or sent) is dropped on arrival, instead of holding a pool
+  // packet through its rx delay only to be dropped then (counted in flood dups either way)
+  bool isRecvDuplicate(const mesh::Packet* packet) override { return getTables()->wasSeen(packet); }
   int searchChannelsByHash(const uint8_t* hash, mesh::GroupChannel channels[], int max_matches) override;
   void onGroupDataRecv(mesh::Packet* packet, uint8_t type, const mesh::GroupChannel& channel, uint8_t* data,
                        size_t len) override;

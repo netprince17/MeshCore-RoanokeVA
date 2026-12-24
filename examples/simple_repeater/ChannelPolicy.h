@@ -12,12 +12,12 @@
 // Channel policy, for firewall rules with tl:chanpol: a list of channels. A channel message (GRP_TXT / GRP_DATA)
 // matches if it is on one of them: its channel hash is the entry's, and its MAC checks out with the entry's secret.
 // An entry is a #name channel or public (the secret comes from the name), or a private channel: a label and its
-// key (16 or 32 bytes). An entry with em:N is listed only at emergency level N or above, and with !em:N only below
+// 16-byte key (the companion app protocol only takes 16-byte channel keys). An entry with em:N is listed only at emergency level N or above, and with !em:N only below
 // level N (EmergencyComms.h). Loaded at boot from CHANNEL_POLICY_FILE, or CHANNEL_POLICY_DEFAULT_CHANNELS if nothing
 // is saved.
 
 #ifndef CHANNEL_POLICY_MAX_CHANNELS
-  #define CHANNEL_POLICY_MAX_CHANNELS  40
+  #define CHANNEL_POLICY_MAX_CHANNELS  80
 #endif
 
 #define CHANNEL_POLICY_NAME_LEN      31   // max characters in a channel name or label (as FIREWALL_CHANNEL_NAME_LEN)
@@ -25,8 +25,8 @@
 // CLI (handleCommand())
 #define CHANNEL_POLICY_PAGE_SLOTS    5    // slots per 'chanpol show<p>' page (long names end a page with "+N more")
 // 'help chanpol' (one reply), as FIREWALL_HELP
-#define CHANNEL_POLICY_HELP  "chanpol [<n> [-] [k:v|k]]|show<p>|clear|setdefault|save|reload|unsave"
-#define CHANNEL_POLICY_COMMAND_MAX   160  // longest 'chanpol' command (a 31-character label and a 64-digit key: ~110)
+#define CHANNEL_POLICY_HELP  "chanpol [<n> [-] [k:v|k]]|add <k:v>|remove <k:v>|show<p>|clear|setdefault|save|reload|unsave"
+#define CHANNEL_POLICY_COMMAND_MAX   160  // longest 'chanpol' command (a 31-character label and a 32-digit key: ~80)
 
 #define CHANNEL_POLICY_FILE  "/chan_pol_v1"   // saved channels: one "<n> - <config>" line per channel (a new format: _v2)
 
@@ -42,8 +42,9 @@ static const char* const CHANNEL_POLICY_DEFAULT_CHANNELS[] = {
    "ch:#weather",
    "ch:#hamradio",
    "ch:#gmrs",
-   "ch:#test        !em:1",
-   "ch:#bot         !em:1",
+   "ch:#test        !em:3",
+   "ch:#bot         !em:3",
+   "ch:#testing     !em:3",
    "ch:#emergency",
    "ch:#news",
    "ch:#va",
@@ -55,20 +56,19 @@ static const char* const CHANNEL_POLICY_DEFAULT_CHANNELS[] = {
    "ch:#newrivervalley",
    "ch:#valleymesh",
    "ch:#lynchburg",
-   "ch:#harrisburg",
    "ch:#repeaters",
-   "ch:#cavebot     !em:2",
-   "ch:#porchlight  !em:2",
+   "ch:#cavebot",
+   "ch:#porchlight",
   nullptr
 };
 
 struct ChannelPolicyEntry {
   char    name[CHANNEL_POLICY_NAME_LEN + 1];   // "#name", "public" or a private channel's label, empty = unused
-  uint8_t secret[CHANNEL_KEY_MAX_SIZE];         // the channel's secret, a 16-byte one with its second half zero
+  uint8_t secret[CHANNEL_KEY_SIZE];             // the channel's secret
   uint8_t hash;                                 // the channel hash, sha256(secret)[0]
   uint8_t em;                                   // em:N tier (EMCOM_TIER_MASK, 0 = none), EMCOM_NEGATED for !em:N
 };
-static_assert(sizeof(ChannelPolicyEntry) == 66, "channel policy entry must stay 66 bytes");
+static_assert(sizeof(ChannelPolicyEntry) == 50, "channel policy entry must stay 50 bytes");
 static_assert(CHANNEL_POLICY_MAX_CHANNELS <= 255, "ChannelPolicy keeps its highest slot in use in 8 bits");
 
 class ChannelPolicy : private TableCli {
@@ -161,7 +161,7 @@ public:
   }
 
   // Sets channel 'number' from 'config' (as FirewallTable::set()): ch:<#name|public|label, 31>, ck:<private key,
-  // 32 or 64 hex digits>, em:<1-8> or !em:<1-8> (em:- removes it). A #name or public channel's secret comes from
+  // 32 hex digits>, em:<1-8> or !em:<1-8> (em:- removes it). A #name or public channel's secret comes from
   // its name, so it takes no ck. Any other ch value is a private channel's label, and needs ck; given alone it
   // renames the slot's private channel. An entry needs ch, and can't repeat another slot's channel (the same
   // secret). All or nothing. Returns nullptr, or an error message.
@@ -178,7 +178,7 @@ public:
 
     bool any_field = false;
     bool has_key = false;
-    uint8_t key[CHANNEL_KEY_MAX_SIZE];
+    uint8_t key[CHANNEL_KEY_SIZE];
     const char* p = config;
     while (true) {
       while (*p == ' ') p++;   // skip spaces between fields
@@ -207,7 +207,7 @@ public:
         e.name[v_len] = 0;
 
       } else if (isKey(field, "ck")) {   // private channel key
-        if (!parseKey(v, v_len, key)) return "bad ck value, 32 or 64 hex digits";
+        if (!parseKey(v, v_len, key)) return "bad ck value, 32 hex digits";
         has_key = true;
 
       } else if (isKey(field, "em")) {   // emergency tier: listed from level N up, !em:N below it
@@ -235,14 +235,13 @@ public:
     int name_len = strlen(e.name);
     if (isSecretFromName(e.name, name_len)) {   // a #name channel or public
       if (has_key) return "ck not used with #name or public";
-      memset(e.secret, 0, sizeof(e.secret));
       channelSecretFromName(e.name, name_len, e.secret);
     } else if (has_key) {                       // a private channel, with its key
       memcpy(e.secret, key, sizeof(e.secret));
     } else if (!was_private) {                  // a label with no key to keep
       return "ck needed for a private channel";
     }
-    e.hash = channelHash(e.secret, channelSecretLength(e.secret));
+    e.hash = channelHash(e.secret, CHANNEL_KEY_SIZE);
 
     int other = find(e.secret);
     if (other >= 0 && other != number) {
@@ -271,7 +270,7 @@ public:
       const ChannelPolicyEntry* e = &_entries[i];
       if (e->name[0] == 0 || e->hash != hash) continue;   // empty slot, or another channel hash
       if (!emcomActive(e->em, emcom_level)) continue;      // not listed at this emergency level
-      if (hasChannelMac(packet, e->secret, channelSecretLength(e->secret))) {
+      if (hasChannelMac(packet, e->secret, CHANNEL_KEY_SIZE)) {
         slot = i;
         return LOOKUP_MATCH;
       }
@@ -342,9 +341,8 @@ public:
     if (isKey(key, "ch")) return sprintf(dest, "%s", e->name);
     if (isKey(key, "ck")) {
       if (!isPrivate(e)) return -1;
-      int len = channelSecretLength(e->secret);
-      for (int i = 0; i < len; i++) sprintf(&dest[i * 2], "%02x", e->secret[i]);
-      return len * 2;
+      for (int i = 0; i < CHANNEL_KEY_SIZE; i++) sprintf(&dest[i * 2], "%02x", e->secret[i]);
+      return CHANNEL_KEY_SIZE * 2;
     }
     return -1;
   }
@@ -403,7 +401,10 @@ public:
 
   // CLI 'chanpol': the same commands as 'routepol' (see RoutePolicy::handleCommand()). 'chanpol show' (every
   // channel, serial console only) is handled by MyMesh (printAll()). Show pages: "OK", then "slot name hash
-  // match_count [em]" lines.
+  // match_count [em]" lines. Also:
+  //   chanpol add <k:v ...>      a channel (as 'chanpol <n> - <k:v ...>') in the lowest empty slot
+  //   chanpol remove <k:v ...>   empties the slot of the channel named by ch (and ck, for a private channel, or
+  //                              its label alone if no other private channel has it)
   void handleCommand(const char* command, char* reply) {
     while (*command == ' ') command++;
 
@@ -452,6 +453,38 @@ public:
         strcpy(reply, "OK - saved channels removed, defaults load at boot (or chanpol setdefault)");
       }
 
+    } else if (isCommandWord(command, "add")) {   // a channel in the lowest empty slot
+      const char* config = &command[3];
+      while (*config == ' ') config++;
+      if (*config == 0) {
+        strcpy(reply, "Err - use: chanpol add ch:<#name|public|label> [ck:<key>] [em:<1-8>|!em:<1-8>]");
+        return;
+      }
+      int slot = -1;
+      for (int i = 0; i < CHANNEL_POLICY_MAX_CHANNELS && slot < 0; i++) {
+        if (getEntry(i) == nullptr) slot = i;
+      }
+      if (slot < 0) {
+        sprintf(reply, "Err - no free slot (%d in use)", CHANNEL_POLICY_MAX_CHANNELS);
+        return;
+      }
+      const char* err = set(slot, true, config);   // all or nothing: the slot stays empty if it fails
+      if (err != nullptr) {
+        sprintf(reply, "Err - %s", err);
+      } else {
+        sprintf(reply, "OK - added in slot %d, not saved (chanpol save)", slot);
+      }
+
+    } else if (isCommandWord(command, "remove")) {   // empties the slot of a channel named by ch (and ck)
+      const char* err = nullptr;
+      int slot = findByConfig(&command[6], err);
+      if (slot < 0) {
+        sprintf(reply, "Err - %s", err);
+        return;
+      }
+      set(slot, true, "");   // an empty config with reset empties the slot (and its match count)
+      sprintf(reply, "OK - removed from slot %d, not saved (chanpol save)", slot);
+
     } else if (memcmp(command, "show", 4) == 0) {   // a page of slots
       const char* p = &command[4];
       int page = parseSlotNumber(p);
@@ -496,7 +529,7 @@ public:
       const char* p = command;
       int number = parseSlotNumber(p);
       if (number < 0 || number >= CHANNEL_POLICY_MAX_CHANNELS) {
-        sprintf(reply, "Err - use: chanpol [<0-%d> [-] [key:value|key ...]]|show<p>|clear|setdefault|save|reload|unsave", CHANNEL_POLICY_MAX_CHANNELS - 1);
+        sprintf(reply, "Err - use: chanpol [<0-%d> [-] [key:value|key ...]]|add|remove|show<p>|clear|setdefault|save|reload|unsave", CHANNEL_POLICY_MAX_CHANNELS - 1);
         return;
       }
 
@@ -620,11 +653,10 @@ private:
     return -1;
   }
 
-  // ck value: 32 or 64 hex digits, a 16- or 32-byte key, into 'key' (CHANNEL_KEY_MAX_SIZE bytes, a 16-byte key
-  // with its second half zero). An all-zero key is refused (it has no secret).
+  // ck value: 32 hex digits, a 16-byte key, into 'key' (CHANNEL_KEY_SIZE bytes). An all-zero key is refused (it has
+  // no secret).
   static bool parseKey(const char* s, int len, uint8_t* key) {
-    if (len != CHANNEL_KEY_SIZE * 2 && len != CHANNEL_KEY_MAX_SIZE * 2) return false;
-    memset(key, 0, CHANNEL_KEY_MAX_SIZE);
+    if (len != CHANNEL_KEY_SIZE * 2) return false;
     bool any = false;
     for (int b = 0; b < len / 2; b++) {
       int hi = hexDigit(s[b * 2]);
@@ -647,11 +679,101 @@ private:
     }
   }
 
+  // true if 'command' is the word 'word', alone or followed by a space
+  static bool isCommandWord(const char* command, const char* word) {
+    int len = strlen(word);
+    return memcmp(command, word, len) == 0 && (command[len] == 0 || command[len] == ' ');
+  }
+
+  // For 'chanpol remove': the slot of the channel 'config' names, "ch:<#name|public|label> [ck:<key>]": a #name
+  // channel or public by its name, a private channel by its key, or by its label alone if no other private channel
+  // has that label. -1 if none, 'err' saying why.
+  int findByConfig(const char* config, const char*& err) const {
+    static char msg[64];
+    const char* name = nullptr;
+    int name_len = 0;
+    uint8_t key[CHANNEL_KEY_SIZE];
+    bool has_key = false;
+    const char* p = config;
+    while (true) {
+      while (*p == ' ') p++;
+      if (*p == 0) break;
+      const char* field = p;
+      while (*p != 0 && *p != ' ') p++;
+      int field_len = p - field;
+      if (field_len < 4 || field[2] != ':') {
+        err = "bad field, use xx:value";
+        return -1;
+      }
+      const char* v = field + 3;
+      int v_len = field_len - 3;
+      if (isKey(field, "ch")) {
+        if (v_len > CHANNEL_POLICY_NAME_LEN || (v[0] == '#' && v_len < 2)) {
+          err = "bad ch value, #name, public or a label, up to 31 characters";
+          return -1;
+        }
+        name = v;
+        name_len = v_len;
+      } else if (isKey(field, "ck")) {
+        if (!parseKey(v, v_len, key)) {
+          err = "bad ck value, 32 hex digits";
+          return -1;
+        }
+        has_key = true;
+      } else {
+        err = "remove takes ch, and ck for a private channel";
+        return -1;
+      }
+    }
+    if (name == nullptr) {
+      err = "use: chanpol remove ch:<#name|public|label> [ck:<key>]";
+      return -1;
+    }
+    if (isSecretFromName(name, name_len)) {   // a #name channel or public: its secret from the name
+      if (has_key) {
+        err = "ck not used with #name or public";
+        return -1;
+      }
+      uint8_t secret[CHANNEL_KEY_SIZE];
+      channelSecretFromName(name, name_len, secret);
+      int slot = find(secret);
+      if (slot < 0) {
+        snprintf(msg, sizeof(msg), "%.*s isn't listed", name_len, name);
+        err = msg;
+      }
+      return slot;
+    }
+    if (has_key) {   // a private channel, by its key
+      int slot = find(key);
+      if (slot < 0) {
+        snprintf(msg, sizeof(msg), "no channel with that key");
+        err = msg;
+      }
+      return slot;
+    }
+    int slot = -1;   // a private channel by its label alone: only if one has it
+    for (int i = 0; i < CHANNEL_POLICY_MAX_CHANNELS; i++) {
+      const ChannelPolicyEntry* e = getEntry(i);
+      if (e == nullptr || !isPrivate(e) || (int)strlen(e->name) != name_len || memcmp(e->name, name, name_len) != 0) continue;
+      if (slot >= 0) {
+        snprintf(msg, sizeof(msg), "label in slots %d and %d, add ck", slot, i);
+        err = msg;
+        return -1;
+      }
+      slot = i;
+    }
+    if (slot < 0) {
+      snprintf(msg, sizeof(msg), "%.*s isn't listed", name_len, name);
+      err = msg;
+    }
+    return slot;
+  }
+
   // slot of the channel with this secret, or -1
   int find(const uint8_t* secret) const {
     for (int i = 0; i < CHANNEL_POLICY_MAX_CHANNELS; i++) {
       const ChannelPolicyEntry* e = &_entries[i];
-      if (e->name[0] != 0 && memcmp(e->secret, secret, CHANNEL_KEY_MAX_SIZE) == 0) return i;
+      if (e->name[0] != 0 && memcmp(e->secret, secret, CHANNEL_KEY_SIZE) == 0) return i;
     }
     return -1;
   }

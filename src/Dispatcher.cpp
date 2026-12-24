@@ -135,6 +135,7 @@ void Dispatcher::loop() {
     next_agc_reset_time = futureMillis(getAGCResetInterval());
   }
 
+  checkRecv();   // first: it restarts Rx (eg. after a send) before any slow processing below
   // check inbound (delayed) queue
   {
     Packet* pkt = _mgr->getNextInbound(_ms->getMillis());
@@ -142,7 +143,6 @@ void Dispatcher::loop() {
       processRecvPacket(pkt);
     }
   }
-  checkRecv();
   checkSend();
 }
 
@@ -201,6 +201,8 @@ void Dispatcher::checkRecv() {
       pkt = _mgr->allocNew();
       if (pkt == NULL) {
         MESH_DEBUG_PRINTLN("%s Dispatcher::checkRecv(): WARNING: received data, no unused packets available!", getLogDateTime());
+        _err_flags |= ERR_EVENT_FULL;
+        logRxPoolEmpty();
       } else {
         if (tryParsePacket(pkt, raw, len)) {
           pkt->_snr = _radio->getLastSNR() * 4.0f;
@@ -244,6 +246,8 @@ void Dispatcher::checkRecv() {
       if (_delay < 50) {
         MESH_DEBUG_PRINTLN("%s Dispatcher::checkRecv(), score delay below threshold (%d)", getLogDateTime(), _delay);
         processRecvPacket(pkt);   // is below the score delay threshold, so process immediately
+      } else if (isRecvDuplicate(pkt)) {
+        _mgr->free(pkt);          // already handled: it would only be dropped after the delay
       } else {
         MESH_DEBUG_PRINTLN("%s Dispatcher::checkRecv(), score delay is: %d millis", getLogDateTime(), _delay);
         if (_delay > MAX_RX_DELAY_MILLIS) {

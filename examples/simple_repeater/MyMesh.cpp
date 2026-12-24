@@ -1081,7 +1081,7 @@ MyMesh::MyMesh(mesh::MainBoard &board, mesh::Radio &radio, mesh::MillisecondCloc
   _prefs.airtime_factor = 1.0;
   _prefs.rx_delay_base = 3.0f;   // turn off by default, was 10.0;
   _prefs.tx_delay_factor = 1.5f; // was 0.25f
-  _prefs.direct_tx_delay_factor = 1.0f; // was 0.2
+  _prefs.direct_tx_delay_factor = 0.3f; // upstream default (was 0.2): a random wait of up to 1.5 airtimes per hop
   StrHelper::strncpy(_prefs.node_name, ADVERT_NAME, sizeof(_prefs.node_name));
   _prefs.node_lat = ADVERT_LAT;
   _prefs.node_lon = ADVERT_LON;
@@ -1610,6 +1610,7 @@ void MyMesh::handleCommand(uint32_t sender_timestamp, char *command, char *reply
     }
   } else if (direct.handleSetting(command, reply)) {   // set / get direct.*
   } else if (nbr.handleSetting(command, reply)) {   // set / get nbr.*
+  } else if (firewall.handleSetting(command, reply)) {   // set / get fw.d1-3 (fw.enabled is the shared CLI's)
   } else if (isTableCommand(command, "nbr")) {   // packets heard from each neighbor, pings
     if (strcmp(command, "nbr show") == 0) {
       if (isSerialConsole(command, sender_timestamp, "nbr show<p>", reply)) {
