@@ -43,12 +43,13 @@ The default rules keep messages flowing while limiting overhead packets, with th
 - **16** `reqlm1`: limit nearby requests, 30 requests in a burst, then recover 1 per 30 minutes.
 - **17** `reqlm2`: limit mid-range requests, 30 requests in a burst, then recover 1 per hour.
 - **18** `wrdrvlm`: allow #wardriving channel messages within 3 hops.
-- **19** `chanlm1`: count nearby and mid-range channel messages, 8 messages in a burst, then recover 1 per 15 seconds.
-- **20** `chanlm2`: limit distant channel messages, 6 messages in a burst, then recover 1 per 15 seconds.
-- **21** `chandos1`: limit all distant channel messages together, 10 messages in a burst, then recover 1 per 6 seconds.
-- **22** `senddos1`: limit all distant adverts together, 8 adverts in a burst, then recover 1 per 5 seconds.
-- **23** `acptfld`: forwards everything else (unscoped flood-routed packets).
-- **24** `acpttfld`: forwards everything else (scoped flood-routed packets).
+- **19** `emcmloc`: drops channel messages on `#emcom-local` that are sent without a region.
+- **20** `chanlm1`: count nearby and mid-range channel messages, 8 messages in a burst, then recover 1 per 15 seconds.
+- **21** `chanlm2`: limit distant channel messages, 6 messages in a burst, then recover 1 per 15 seconds.
+- **22** `chandos1`: limit all distant channel messages together, 10 messages in a burst, then recover 1 per 6 seconds.
+- **23** `senddos1`: limit all distant adverts together, 8 adverts in a burst, then recover 1 per 5 seconds.
+- **24** `acptfld`: forwards everything else (unscoped flood-routed packets).
+- **25** `acpttfld`: forwards everything else (scoped flood-routed packets).
 
 Nearby means within `d1` hops (4 by default), mid-range within `d2` (7), and distant further than that; see [Hop distances](#hop-distances).
 
@@ -84,12 +85,13 @@ fw 15 nm:anrqlm2  pt:anonreq hp:d1+-d2 tl:sendtrk       lb:30 lr:1h  ac:drop
 fw 16 nm:reqlm1   pt:req     hp:0-d1 tl:sendtrk       lb:30 lr:30m ac:drop
 fw 17 nm:reqlm2   pt:req     hp:d1+-d2 tl:sendtrk       lb:30 lr:1h  ac:drop
 fw 18 nm:wrdrvlm  pt:grptxt  hp:3-63 ch:#wardriving                ac:drop
-fw 19 nm:chanlm1             hp:0-d2 tl:chantrk       lb:8  lr:15s ac:fwd
-fw 20 nm:chanlm2             hp:>d2  tl:chantrk       lb:6  lr:15s ac:drop
-fw 21 nm:chandos1 pt:grptxt  hp:>d2  tl:pkttrk   ls:0 lb:10 lr:6s  ac:drop
-fw 22 nm:senddos1 pt:adv     hp:>d2  tl:pkttrk   ls:1 lb:8  lr:5s  ac:drop
-fw 23 nm:acptfld                     rt:flood                      ac:fwd
-fw 24 nm:acpttfld                    rt:tflood                     ac:fwd
+fw 19 nm:emcmloc             rg:*    ch:#emcom-local               ac:drop
+fw 20 nm:chanlm1             hp:0-d2 tl:chantrk       lb:8  lr:15s ac:fwd
+fw 21 nm:chanlm2             hp:>d2  tl:chantrk       lb:6  lr:15s ac:drop
+fw 22 nm:chandos1 pt:grptxt  hp:>d2  tl:pkttrk   ls:0 lb:10 lr:6s  ac:drop
+fw 23 nm:senddos1 pt:adv     hp:>d2  tl:pkttrk   ls:1 lb:8  lr:5s  ac:drop
+fw 24 nm:acptfld                     rt:flood                      ac:fwd
+fw 25 nm:acpttfld                    rt:tflood                     ac:fwd
 ```
 
 | Key | Field | Value |
@@ -135,7 +137,7 @@ fw advlm1 -                # OK - rule 11 cleared
 
 ```
 fw 18 en:0                                        # wrdrvlm stops being checked
-fw 25 - nm:test pt:adv hp:9-63 ac:drop en:0       # add a rule disabled, to enable later
+fw 26 - nm:test pt:adv hp:9-63 ac:drop en:0       # add a rule disabled, to enable later
 fw 18 en                                          # shows en:0 or en:1
 ```
 
@@ -155,9 +157,9 @@ higher. `!em:N` does the opposite: the rule is only checked while the level is b
 an emergency should lift. See [docs/emergency_comms.md](emergency_comms.md) for the `emcom` command.
 
 ```
-fw 25 nm:emlm1 hp:0-7 tl:chantrk lb:20 lr:5s ac:fwd em:1    # a looser limit during any emergency
-fw 19 !em:1                                                 # chanlm1 only outside an emergency
-fw 25 em:-                                                  # removes the em setting: always checked
+fw 26 nm:emlm1 hp:0-7 tl:chantrk lb:20 lr:5s ac:fwd em:1    # a looser limit during any emergency
+fw 20 !em:1                                                 # chanlm1 only outside an emergency
+fw 26 em:-                                                  # removes the em setting: always checked
 ```
 
 - A rule outside its levels is skipped as if it were disabled: no matches, and no `fw cpu` time. Nothing about the
@@ -217,9 +219,9 @@ fw 13 hp                  # hp:>d2 (7-63): the setting, then its hops now
 A `!` before `pt`, `hp`, `rb`, `rt`, `ch`, `rg`, `tl` or `em` negates that field: the rule applies to the packets the field doesn't match (for `em`, at the emergency levels it doesn't).
 
 ```
-fw 25 nm:distant !hp:0-8 !pt:grptxt ac:drop   # past 8 hops, anything but channel messages
-fw 26 nm:notva   !rg:us-va           ac:drop   # not in us-va: another region, or unscoped
-fw 27 nm:chanalw !tl:chanpol         ac:drop   # channel messages not on a listed channel
+fw 26 nm:distant !hp:0-8 !pt:grptxt ac:drop   # past 8 hops, anything but channel messages
+fw 27 nm:notva   !rg:us-va           ac:drop   # not in us-va: another region, or unscoped
+fw 28 nm:chanalw !tl:chanpol         ac:drop   # channel messages not on a listed channel
 ```
 
 - `!ch` still only applies to channel messages: `!ch:#wardriving` matches messages on any other channel, never
@@ -242,8 +244,8 @@ fw 27 nm:chanalw !tl:chanpol         ac:drop   # channel messages not on a liste
   and the firewall log shows no key. The tracking tables keep their key (the sender, channel hash or slot).
 - `!pt` can't go with `tl:sendtrk`, which tracks only some packet types. `nm`, `ac`, `en`, `lb`, `lr` and `ls` aren't
   matches, so they take no `!`.
-- Giving the field again without `!` ends the negation, eg. `fw 25 hp:0-8`; `hp:-` unsets it (`!hp:-` is refused).
-  `fw 25 hp` shows `!hp:0-8` while it's negated.
+- Giving the field again without `!` ends the negation, eg. `fw 26 hp:0-8`; `hp:-` unsets it (`!hp:-` is refused).
+  `fw 26 hp` shows `!hp:0-8` while it's negated.
 
 ### Channels by name
 
@@ -252,7 +254,7 @@ A channel hash is only 1 byte, so `ch:81` matches every channel whose hash is 81
 
 ```
 fw 18 ch:#wardriving
-fw 25 nm:pubdrop pt:grptxt hp:9-63 ch:public ac:drop
+fw 26 nm:pubdrop pt:grptxt hp:9-63 ch:public ac:drop
 ```
 
 - A hashtag channel's secret is made from its name (the first 16 bytes of sha256 of `#name`, as the apps make it),
@@ -264,8 +266,8 @@ fw 25 nm:pubdrop pt:grptxt hp:9-63 ch:public ac:drop
   Up to 31 characters, as in the companion apps.
 - Private channels can't be named in a rule: their names are only labels in each app. List them in the
   [channel policy table](#channel-policy-table) with their key instead.
-- The rules can use up to 8 different names in all. A name is free again once no rule uses it. A rule
-  line can't be over 159 characters, so very long `ch` and `rg` names together can be refused.
+- The rules can use up to 8 different names in all, and the default rules use 5. A name is free again once no rule uses
+  it. A rule line can't be over 159 characters, so very long `ch` and `rg` names together can be refused.
 - The MAC check costs about 0.3-0.5 ms on an nRF52 and runs only on messages with the channel's hash, once per
   message however many rules name that channel. `fw cpu` shows it.
 - `ch:<hex>` still matches by the hash alone. `tl:chantrk` still counts channels by their hash.
@@ -313,20 +315,23 @@ chanpol 3  ch:#hamradio
 chanpol 4  ch:#gmrs
 chanpol 5  ch:#test            !em:3
 chanpol 6  ch:#bot             !em:3
-chanpol 7  ch:#emergency
-chanpol 8  ch:#news
-chanpol 9  ch:#va
-chanpol 10 ch:#roanokeva
-chanpol 11 ch:#cavespringva
-chanpol 12 ch:#covingtonva
-chanpol 13 ch:#swva
-chanpol 14 ch:#southwestva
-chanpol 15 ch:#newrivervalley
-chanpol 16 ch:#valleymesh
-chanpol 17 ch:#lynchburg
-chanpol 18 ch:#repeaters
-chanpol 19 ch:#cavebot
-chanpol 20 ch:#porchlight
+chanpol 7  ch:#testing         !em:3
+chanpol 8  ch:#info
+chanpol 9  ch:#emergency
+chanpol 10 ch:#news
+chanpol 11 ch:#va
+chanpol 12 ch:#roanokeva
+chanpol 13 ch:#cavespringva
+chanpol 14 ch:#covingtonva
+chanpol 15 ch:#swva
+chanpol 16 ch:#southwestva
+chanpol 17 ch:#newrivervalley
+chanpol 18 ch:#valleymesh
+chanpol 19 ch:#lynchburg
+chanpol 20 ch:#emcom-local
+chanpol 21 ch:#cavebot
+chanpol 22 ch:#repeaters
+chanpol 23 ch:#porchlight
 ```
 
 | Slot | Channel | Hash | `em` | Listed |
@@ -338,20 +343,23 @@ chanpol 20 ch:#porchlight
 | 4 | `#gmrs` | 8c | - | always |
 | 5 | `#test` | d9 | `!em:3` | below emergency level 3 |
 | 6 | `#bot` | ca | `!em:3` | below emergency level 3 |
-| 7 | `#emergency` | 68 | - | always |
-| 8 | `#news` | 03 | - | always |
-| 9 | `#va` | 2b | - | always |
-| 10 | `#roanokeva` | 24 | - | always |
-| 11 | `#cavespringva` | ec | - | always |
-| 12 | `#covingtonva` | 57 | - | always |
-| 13 | `#swva` | 89 | - | always |
-| 14 | `#southwestva` | ec | - | always |
-| 15 | `#newrivervalley` | d4 | - | always |
-| 16 | `#valleymesh` | b4 | - | always |
-| 17 | `#lynchburg` | 9c | - | always |
-| 18 | `#repeaters` | 5e | - | always |
-| 19 | `#cavebot` | 71 | - | always |
-| 20 | `#porchlight` | 87 | - | always |
+| 7 | `#testing` | 59 | `!em:3` | below emergency level 3 |
+| 8 | `#info` | 3b | - | always |
+| 9 | `#emergency` | 68 | - | always |
+| 10 | `#news` | 03 | - | always |
+| 11 | `#va` | 2b | - | always |
+| 12 | `#roanokeva` | 24 | - | always |
+| 13 | `#cavespringva` | ec | - | always |
+| 14 | `#covingtonva` | 57 | - | always |
+| 15 | `#swva` | 89 | - | always |
+| 16 | `#southwestva` | ec | - | always |
+| 17 | `#newrivervalley` | d4 | - | always |
+| 18 | `#valleymesh` | b4 | - | always |
+| 19 | `#lynchburg` | 9c | - | always |
+| 20 | `#emcom-local` | 3e | - | always |
+| 21 | `#cavebot` | 71 | - | always |
+| 22 | `#repeaters` | 5e | - | always |
+| 23 | `#porchlight` | 87 | - | always |
 
 The default rule that uses the table, `fw 6 nm:emchpol !tl:chanpol ac:drop em:3`, is only checked at emergency level 3 and up, so by default the table only filters channels then. See [docs/emergency_comms.md](emergency_comms.md) for what gets through at each level.
 
@@ -359,14 +367,14 @@ Other channels are added with `chanpol add`, which takes the lowest empty slot a
 of your choice with `chanpol <n>`. `chanpol remove` empties a channel's slot without looking it up first:
 
 ```
-chanpol add ch:#chatter                                          # OK - added in slot 21, not saved (chanpol save)
+chanpol add ch:#chatter                                          # OK - added in slot 24, not saved (chanpol save)
 chanpol add ch:#emcomops em:3                                    # listed only from emergency level 3
-chanpol remove ch:#chatter                                       # OK - removed from slot 21, not saved (chanpol save)
+chanpol remove ch:#chatter                                       # OK - removed from slot 24, not saved (chanpol save)
 chanpol save
 ```
 
 ```
-chanpol 21 ch:ops        ck:0123456789abcdef0123456789abcdef    # a private channel: a label and its key
+chanpol 24 ch:ops        ck:0123456789abcdef0123456789abcdef    # a private channel: a label and its key
 fw insert 18                                                     # a rule using the table, before wrdrvlm:
 fw 18 nm:chanfar hp:3-63 tl:chanpol ac:drop                       # drop listed channels from 3 hops
 ```
@@ -572,8 +580,8 @@ Each channel can send `lb` messages in a row, then 1 more every `lr`. A message 
 The default rules use it with commands like these:
 
 ```
-fw 19 nm:chanlm1             hp:0-d2 tl:chantrk       lb:8  lr:15s ac:fwd
-fw 20 nm:chanlm2             hp:>d2  tl:chantrk       lb:6  lr:15s ac:drop
+fw 20 nm:chanlm1             hp:0-d2 tl:chantrk       lb:8  lr:15s ac:fwd
+fw 21 nm:chanlm2             hp:>d2  tl:chantrk       lb:6  lr:15s ac:drop
 ```
 
 `chanlm1` uses `ac:fwd`, so nearby messages are always forwarded, but they are counted and use up the channel's allowance first.
@@ -586,8 +594,8 @@ fw 20 nm:chanlm2             hp:>d2  tl:chantrk       lb:6  lr:15s ac:drop
 Rules share each channel's clock, and a rule can never push it further ahead than its own window (`lb` x `lr`). This gives rules with a larger window priority. For example:
 
 ```
-fw 25 nm:chanex1 hp:0-8  tl:chantrk lb:10 lr:30s ac:drop   # local:   window 300 s, then 2 a minute
-fw 26 nm:chanex2 hp:9-63 tl:chantrk lb:6  lr:30s ac:drop   # distant: window 180 s, then 2 a minute
+fw 26 nm:chanex1 hp:0-8  tl:chantrk lb:10 lr:30s ac:drop   # local:   window 300 s, then 2 a minute
+fw 27 nm:chanex2 hp:9-63 tl:chantrk lb:6  lr:30s ac:drop   # distant: window 180 s, then 2 a minute
 ```
 
 Distant messages can only push the clock about 180 s ahead, so local users keep the rest of their 300 s window (about 4 messages). If the windows were equal, distant messages could use up the whole allowance. Keep the lower-priority window clearly smaller, and give rules on the same clock non-overlapping matches (eg. `hp:0-8` and `hp:9-63`), so each message is counted once.
@@ -605,8 +613,8 @@ The slot can send `lb` packets in a row, then 1 more every `lr`. A packet over t
 The default rules use it with commands like these:
 
 ```
-fw 21 nm:chandos1 pt:grptxt  hp:>d2  tl:pkttrk   ls:0 lb:10 lr:6s  ac:drop
-fw 22 nm:senddos1 pt:adv     hp:>d2  tl:pkttrk   ls:1 lb:8  lr:5s  ac:drop
+fw 22 nm:chandos1 pt:grptxt  hp:>d2  tl:pkttrk   ls:0 lb:10 lr:6s  ac:drop
+fw 23 nm:senddos1 pt:adv     hp:>d2  tl:pkttrk   ls:1 lb:8  lr:5s  ac:drop
 ```
 
 Their limits are far above normal traffic, so they only act during a flood of packets.
@@ -637,8 +645,8 @@ fw log
 drops: 1873 since boot, 128 logged
 # age rule         type     route   hops  key
   12s 13 advlm3    adv      flood     11  pre a1b2c3d4
-  40s 20 chanlm2   grptxt   tflood     9  ch 5e
-   1m 21 chandos1  grptxt   flood     10  ls 0
+  40s 21 chanlm2   grptxt   tflood     9  ch 5e
+   1m 22 chandos1  grptxt   flood     10  ls 0
    3m 10 hoppol    req      flood      9  hop req
    5m 17 reqlm2    req      tflood     6  src 3a via 9e
    7m  9 routepol  txt      flood      4  route 2 (reqfld1)
@@ -664,8 +672,8 @@ Pages leave out the labels, the rule names and the route type to fit 5 entries i
 fw log1
 drops: 1873
 12s 13 adv 11 a1b2c3d4
-40s 20 grptxt 9 5e
-1m 21 grptxt 10 0
+40s 21 grptxt 9 5e
+1m 22 grptxt 10 0
 3m 10 req 9
 4m 10 txt 12 rb2
 ...
@@ -689,8 +697,8 @@ On pages, `-` is a drop with no rule matched and `old` a rule since replaced. Th
 ```
 fw log csv
 age_s,uptime_s,rule,name,type,route,hops,table,key
-12,86388,4,advlm3,adv,flood,11,sendtrk,a1b2c3d4
-40,86360,13,chanlm2,grptxt,tflood,9,chantrk,5e
+12,86388,13,advlm3,adv,flood,11,sendtrk,a1b2c3d4
+40,86360,21,chanlm2,grptxt,tflood,9,chantrk,5e
 545,85855,-,(none),raw,flood,2,,
 ```
 

@@ -494,7 +494,7 @@ private:
     _s.alert_battery[1] = 34;   // low
     _s.alert_battery[2] = 33;   // crit
     _s.alert_noisefloor = 10;
-    _s.alert_airtime = 25;
+    _s.alert_airtime = 32;
     _s.alert_primary_missed = 24;
     _s.alert_cooldown_mins = 60;
     makeChannel();

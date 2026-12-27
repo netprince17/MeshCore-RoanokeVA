@@ -54,8 +54,8 @@ chanpol 12 ch:#repeaters            # always listed
 chanpol 15 ch:#emcomops    em:1     # listed only during an emergency
 
 fw 6  nm:emchpol  !tl:chanpol ac:drop em:1                       # filters channels during any emergency (the default is em:3)
-fw 19 nm:chanlm1  hp:0-d2 tl:chantrk lb:8  lr:15s ac:fwd  !em:1   # the normal rate limit, off during an emergency
-fw 25 nm:emlm1    hp:0-7 tl:chantrk lb:20 lr:5s  ac:fwd  em:1    # a looser limit during an emergency
+fw 20 nm:chanlm1  hp:0-d2 tl:chantrk lb:8  lr:15s ac:fwd  !em:1   # the normal rate limit, off during an emergency
+fw 26 nm:emlm1    hp:0-7 tl:chantrk lb:20 lr:5s  ac:fwd  em:1    # a looser limit during an emergency
 ```
 
 | Level | Rule 6 (channel filter) | Channels that get through |
@@ -69,7 +69,8 @@ fw 25 nm:emlm1    hp:0-7 tl:chantrk lb:20 lr:5s  ac:fwd  em:1    # a looser limi
 With these rules and the default channels, each level adds to the one below it:
 
 **Level 0** (normal mode, always active after a reboot)
-- No emergency rules are checked, and every channel gets through.
+- No emergency rules are checked, and every channel gets through. Messages on `#emcom-local` need a region set, at this
+  level and every other: rule 19 `emcmloc` drops the ones without.
 - The normal rules apply: route and hop policy, advert and request limits, the `#wardriving` limit, channel rate
   limits and the distant caps.
 
@@ -89,20 +90,20 @@ With these rules and the default channels, each level adds to the one below it:
 
 **Level 3**
 - Rule 6 `emchpol` is checked: channel messages (text and data) on any channel not listed are dropped.
-- `#test` and `#bot` stop being listed (`!em:3`), so they're dropped at any distance too.
-- 19 channels get through: `public`, `#wx`, `#weather`, `#hamradio`, `#gmrs`, `#emergency`, `#news`, `#va`,
-  `#roanokeva`, `#cavespringva`, `#covingtonva`, `#swva`, `#southwestva`, `#newrivervalley`, `#valleymesh`,
-  `#lynchburg`, `#repeaters`, `#cavebot` and `#porchlight`.
+- `#test`, `#testing` and `#bot` stop being listed (`!em:3`), so they're dropped at any distance too.
+- 21 channels get through: `public`, `#wx`, `#weather`, `#hamradio`, `#gmrs`, `#info`, `#emergency`, `#news`,
+  `#va`, `#roanokeva`, `#cavespringva`, `#covingtonva`, `#swva`, `#southwestva`, `#newrivervalley`, `#valleymesh`,
+  `#lynchburg`, `#emcom-local`, `#cavebot`, `#repeaters` and `#porchlight`.
 
 **Level 4**
 - Rule 7 `emhops2` is checked: any flood-routed packet that has passed 8 or more repeaters is dropped,
   whatever its type.
-- The same 19 channels get through, from up to 7 repeaters away.
+- The same 21 channels get through, from up to 7 repeaters away.
 
 **Level 5**
 - Rule 8 `emhops1` is checked: any flood-routed packet that has passed 5 or more repeaters is dropped,
   whatever its type.
-- The same 19 channels get through, from up to 4 repeaters away.
+- The same 21 channels get through, from up to 4 repeaters away.
 
 **Levels 6-8**
 - The same as level 5. Nothing is marked `em:6` or higher by default, so these levels are free for rules or

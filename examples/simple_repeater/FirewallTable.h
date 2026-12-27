@@ -150,7 +150,8 @@ static const char* const FIREWALL_DEFAULT_RULES[] = {
   "nm:reqlm2   pt:req     hp:d1+-d2   tl:sendtrk       lb:30 lr:60m ac:drop",
 
   // wardriving should be stopped locally
-  "nm:wrdrvlm  pt:grptxt  hp:3-63 ch:#wardriving                    ac:drop",
+  "nm:wrdrvlm  pt:grptxt  hp:3-63   ch:#wardriving                  ac:drop",
+  "nm:emcmloc             rg:*      ch:#emcom-local                 ac:drop",
 
   // limit distant messages to each channel (further than d2 (7) hops), prioritize local messages
   "nm:chanlm1             hp:0-d2     tl:chantrk       lb:8  lr:15s ac:fwd",

@@ -1,6 +1,6 @@
 # RoanokeMesh MeshCore fork
 
-A fork of MeshCore (currently based on upstream 1.18.0) for the RoanokeMesh network. Nearly all of
+A fork of MeshCore (currently based on upstream 1.19.0, merged regularly) for the RoanokeMesh network. Nearly all of
 our work is in the repeater firmware, `examples/simple_repeater/`.
 
 ## Repos and branches

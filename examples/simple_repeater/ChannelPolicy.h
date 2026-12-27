@@ -45,6 +45,7 @@ static const char* const CHANNEL_POLICY_DEFAULT_CHANNELS[] = {
    "ch:#test        !em:3",
    "ch:#bot         !em:3",
    "ch:#testing     !em:3",
+   "ch:#info",
    "ch:#emergency",
    "ch:#news",
    "ch:#va",
@@ -56,8 +57,9 @@ static const char* const CHANNEL_POLICY_DEFAULT_CHANNELS[] = {
    "ch:#newrivervalley",
    "ch:#valleymesh",
    "ch:#lynchburg",
-   "ch:#repeaters",
+   "ch:#emcom-local",
    "ch:#cavebot",
+   "ch:#repeaters",
    "ch:#porchlight",
   nullptr
 };
