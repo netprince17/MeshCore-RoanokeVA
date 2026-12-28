@@ -6,7 +6,7 @@ idle until an admin runs `emcom <level> <hours>`, and the repeater goes back to 
 
 The default firewall already contains emcom firewall rules, so the operator can use the emcom command as necessary.
 
-The level is 0 (no emergency) to 8. A higher level switches on more rules, for example `emcom 2 24` switches on everything marked
+The levels are 0 (no emergency) to 8. A higher level switches on more rules, for example `emcom 2 24` switches on everything marked
 `em:1` or `em:2`, for 24 hours.
 
 ## Commands
