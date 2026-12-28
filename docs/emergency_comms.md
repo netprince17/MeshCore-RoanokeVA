@@ -1,6 +1,6 @@
 # Emergency comms
 
-Emergency comms mode lets a repeater switch to a different set of firewall rules and channels with one command.
+Emergency comms mode lets a repeater switch to a different set of firewall rules with one command.
 Rules and channels for an emergency are set up ahead of time and marked with an emergency tier, `em:N`. They stay
 idle until an admin runs `emcom <level> <hours>`, and the repeater goes back to normal when the time runs out.
 
@@ -14,6 +14,7 @@ The level is 0 (no emergency) to 8. A higher level switches on more: `emcom 2 24
 | `emcom` | Show the level, the time left and how many `em:N` rules are on, eg. `emcom 2, 23h 59m left, em rules on: 6`. |
 | `emcom <1-8> <hours>` | Start an emergency at that level for 1-72 hours, eg. `emcom 1 24`. `<minutes>m` is also taken, eg. `emcom 1 5m` (at most 72 hours), for testing. During an emergency it changes the level and starts the time again. |
 | `emcom 0` | End the emergency now. |
+| `set emcom.cr <0\|7\|8>` / `get emcom.cr` | The coding rate during an emergency, `0` (the default) = left alone. See [Coding rate](#coding-rate). |
 
 A level without a time is refused with the syntax: `Err - use: emcom 0, or emcom <1-8> <1-72 hours>, or emcom <1-8> <1-4320>m`.
 
@@ -30,7 +31,25 @@ OK - emcom 0, emergency ended
 ```
 
 The level lives in RAM only: a reboot starts at level 0, with no emergency. It is never saved, and `config show`
-doesn't include it.
+doesn't include it (it does include `emcom.cr`, which is saved).
+
+## Coding rate
+
+`set emcom.cr 7` (or `8`) raises the radio's LoRa coding rate while an emergency is on, at any level. A higher coding
+rate adds error correction to what the repeater sends, which helps on weak links and with short bursts of
+interference. It's off (`0`) by default.
+
+- It only ever raises the rate: a repeater already at `emcom.cr` or higher keeps its own.
+- No reboot is needed. The rate changes about 2 seconds after the command, once the radio isn't sending or receiving
+  a packet, and goes back when the emergency ends. The saved `set radio` settings don't change.
+- Repeaters and companions at other coding rates still hear this one, and it hears them: each packet's header says
+  which rate it uses. Only this repeater's own transmissions change, so turn it on along a whole route to cover it.
+- It costs airtime: a 60-byte payload at SF7 / 62.5 kHz takes about 27% longer to send at 7 than at 5, and 40% longer
+  at 8. On a busy mesh that can cost more packets (collisions) than it saves.
+- While it's on, RX airtime reads a bit high (`stats`, `alerts.airtime`): it's estimated with our own coding rate.
+- While `tempradio` is active it sets the coding rate, and `emcom.cr` applies once it ends.
+
+The `emcom` reply shows the raised rate: `emcom 2, 23h 59m left, cr 7, em rules on: 6`.
 
 ## Marking rules and channels
 
@@ -150,6 +169,7 @@ These come from an admin's command, so they are sent at once: the 15 minutes of 
 
 | File | |
 |---|---|
-| `examples/simple_repeater/EmergencyComms.h` | the level, the `emcom` CLI, the `em:N` checks |
+| `examples/simple_repeater/EmergencyComms.h` | the level, the `emcom` CLI, `emcom.cr`, the `em:N` checks |
+| `/emcom_v1` | the saved `emcom.cr` setting |
 | `examples/simple_repeater/FirewallTable.h` | `em` on rules |
 | `examples/simple_repeater/ChannelPolicy.h` | `em` on channels |

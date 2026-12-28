@@ -1069,6 +1069,7 @@ MyMesh::MyMesh(mesh::MainBoard &board, mesh::Radio &radio, mesh::MillisecondCloc
   dirty_contacts_expiry = 0;
   last_read_time = 0;
   set_radio_at = revert_radio_at = 0;
+  emcom_cr_at = 0;
   _logging = false;
   region_load_active = false;
   recv_pkt_region = NULL;
@@ -1159,6 +1160,7 @@ void MyMesh::begin(FILESYSTEM *fs) {
   getRNG()->random((uint8_t*)&sender_seed, sizeof(sender_seed));
   firewall.begin(_fs, &region_map, sender_seed);   // after region_map.load(): rules can use region names
   reports.begin(_fs);
+  emcom.begin(_fs);
   direct.begin(_fs, self_id.pub_key);
   uint32_t nbr_seed;   // ping tags and jitter
   getRNG()->random((uint8_t*)&nbr_seed, sizeof(nbr_seed));
@@ -1193,7 +1195,7 @@ void MyMesh::begin(FILESYSTEM *fs) {
   }
 #endif
 
-  radio_driver.setParams(_prefs.freq, _prefs.bw, _prefs.sf, _prefs.cr);
+  applyRadioPrefs();
   radio_driver.setTxPower(_prefs.tx_power_dbm);
 
   radio_driver.setRxBoostedGainMode(_prefs.rx_boosted_gain);
@@ -1221,6 +1223,35 @@ void MyMesh::sendFloodScoped(const TransportKey& scope, mesh::Packet* pkt, uint3
     codes[1] = 0;  // REVISIT: set to 'home' Region, for sender/return region?
     sendFlood(pkt, codes, delay_millis, path_hash_size);
   }
+}
+
+// Sets the radio to the saved params, with emcom.cr's coding rate during an emergency.
+void MyMesh::applyRadioPrefs() {
+  radio_freq = _prefs.freq;
+  radio_bw = _prefs.bw;
+  radio_sf = _prefs.sf;
+  radio_cr = _prefs.cr;
+  active_cr = emcom.codingRateFor(radio_cr);
+  radio_driver.setParams(radio_freq, radio_bw, radio_sf, active_cr);
+}
+
+// emcom.cr: changes the radio's coding rate when an emergency starts or ends (or the setting changes during one), 2
+// seconds later so the CLI reply can go out first, and once the radio isn't sending or receiving a packet. tempradio
+// comes first: applyRadioPrefs() picks the coding rate when it ends.
+void MyMesh::updateEmcomCodingRate() {
+  uint8_t cr = emcom.codingRateFor(radio_cr);
+  if (cr == active_cr || set_radio_at || revert_radio_at) {
+    emcom_cr_at = 0;
+    return;
+  }
+  if (emcom_cr_at == 0) emcom_cr_at = futureMillis(2000);
+  if (!millisHasNowPassed(emcom_cr_at) || !radio_driver.isInRecvMode()) return;
+  radio_driver.resetAGC();   // stops Rx, unless a packet is coming in. The next Dispatcher::loop() restarts it
+  if (radio_driver.isInRecvMode()) return;   // still in Rx: try again on the next pass
+  radio_driver.setParams(radio_freq, radio_bw, radio_sf, cr);
+  active_cr = cr;
+  emcom_cr_at = 0;
+  MESH_DEBUG_PRINTLN("Coding rate now %d", (int)cr);
 }
 
 void MyMesh::applyTempRadioParams(float freq, float bw, uint8_t sf, uint8_t cr, int timeout_mins) {
@@ -1610,6 +1641,7 @@ void MyMesh::handleCommand(uint32_t sender_timestamp, char *command, char *reply
     }
   } else if (direct.handleSetting(command, reply)) {   // set / get direct.*
   } else if (nbr.handleSetting(command, reply)) {   // set / get nbr.*
+  } else if (emcom.handleSetting(command, reply)) {   // set / get emcom.cr
   } else if (firewall.handleSetting(command, reply)) {   // set / get fw.d1-3 (fw.enabled is the shared CLI's)
   } else if (isTableCommand(command, "nbr")) {   // packets heard from each neighbor, pings
     if (strcmp(command, "nbr show") == 0) {
@@ -1634,8 +1666,11 @@ void MyMesh::handleCommand(uint32_t sender_timestamp, char *command, char *reply
     burn.handleCommand(&command[4], reply, board);
   } else if (isTableCommand(command, "emcom")) {   // emergency comms level (the alert is sent from loop())
     emcom.handleCommand(&command[5], reply, uptime_millis);
-    if (memcmp(reply, "Err", 3) != 0) {   // how many em:N rules the level switches on, and a firewall that's off
+    // the raised coding rate (emcom.cr), how many em:N rules the level switches on, and a firewall that's off
+    if (memcmp(reply, "Err", 3) != 0) {
       int n = strlen(reply);
+      uint8_t cr = emcom.codingRateFor(radio_cr);
+      if (cr != radio_cr && !set_radio_at && !revert_radio_at) n += sprintf(&reply[n], ", cr %d", cr);
       if (emcom.getLevel() != 0) n += sprintf(&reply[n], ", em rules on: %d", firewall.countEmcomRules(emcom.getLevel()));
       if (!_prefs.firewall_enabled) strcpy(&reply[n], " (firewall off)");
     }
@@ -1676,6 +1711,7 @@ void MyMesh::handleCommand(uint32_t sender_timestamp, char *command, char *reply
       reports.printSettings(Serial);   // each 'set' saves itself
       direct.printSettings(Serial);
       nbr.printSettings(Serial);
+      emcom.printSettings(Serial);
     }
   } else if (strcmp(command, "region clear") == 0) {   // every region but '*' (stock has only 'region remove')
     region_map.clear();
@@ -1717,7 +1753,7 @@ void MyMesh::loop() {
 
   if (revert_radio_at && millisHasNowPassed(revert_radio_at)) { // revert radio params to orig
     revert_radio_at = 0;                                        // clear timer
-    radio_driver.setParams(_prefs.freq, _prefs.bw, _prefs.sf, _prefs.cr);
+    applyRadioPrefs();
     MESH_DEBUG_PRINTLN("Radio params restored");
   }
 
@@ -1802,6 +1838,7 @@ void MyMesh::loop() {
   emcom.loop(uptime_millis);
   const char* emcom_alert = emcom.takeAlert();
   if (emcom_alert != nullptr && reports.isAlertsEnabled()) sendReportText(emcom_alert, 0);
+  updateEmcomCodingRate();
 
   // direct: deadlines passed, and resends of packets the next hop wasn't heard relaying (direct.mode 2)
   uint8_t raw_len;

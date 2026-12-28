@@ -28,7 +28,8 @@ our work is in the repeater firmware, `examples/simple_repeater/`.
 - Reports.h: `report` replies and alerts on the #repeaters channel (`reports.*`, `alerts.*`).
 - PrimaryRepeater.h: backup mode (`primary`).
 - EmergencyComms.h: emergency level 0-8 for up to 72 hours, RAM only (`emcom`). Rules and chanpol entries with
-  `em:N` take part from level N up, `!em:N` below it; start / change / end alerts go out through Reports.
+  `em:N` take part from level N up, `!em:N` below it; start / change / end alerts go out through Reports. `emcom.cr` (saved, 0 = off by default)
+  raises the radio's coding rate during an emergency, without a reboot (MyMesh::updateEmcomCodingRate()).
 - BurnIn.h: CPU burn-in for battery tests, no transmitting (`burn`).
 - DirectRetry.h: checks the next hop relays our direct-routed packets, optional resends (`direct`).
 - NeighborTracking.h: packets heard per last hop (first hash byte), SNR / RSSI average, RAM only, and

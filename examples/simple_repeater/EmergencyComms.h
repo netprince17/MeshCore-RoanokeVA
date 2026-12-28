@@ -3,14 +3,19 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include "TableFile.h"
 
 // Emergency comms mode (docs/emergency_comms.md): a level, 0 (no emergency) to 8, set by 'emcom' for a time, at
 // most 72 hours. Firewall rules and channel policy entries with em:N take part only at level N or above, and with
 // !em:N only below level N, so rules and channels for an emergency can be set up ahead of time and switched on
 // with one command. The level lives in RAM only: a reboot starts at level 0. Starting, changing and ending an
 // emergency each leave an alert (takeAlert()) for MyMesh to send on the reports channel.
-// MyMesh only hooks it up: loop() on every pass, the 'emcom' command, and the level for the firewall.
+// emcom.cr (saved, off by default) raises the radio's coding rate during an emergency. It only affects what we send:
+// a LoRa header says which coding rate its packet uses, so nodes with different ones still hear each other.
+// MyMesh only hooks it up: loop() on every pass, the 'emcom' command, the 'emcom.cr' setting, the level for the
+// firewall, and the coding rate for the radio.
 
+#define EMCOM_FILE          "/emcom_v1"   // saved settings: one 'set' line each ("emcom.cr 7")
 #define EMCOM_MAX_LEVEL     8
 #define EMCOM_MAX_MINUTES   (72 * 60)   // the longest emergency: 72 hours
 
@@ -50,6 +55,34 @@ class EmergencyComms {
   uint8_t _level;          // 0: no emergency
   uint64_t _end_millis;    // uptime when the emergency ends
   char _alert[48];         // an alert to send, empty if none (takeAlert())
+  uint8_t _cr;             // emcom.cr: the coding rate during an emergency (7 or 8), 0 = left alone
+  FILESYSTEM* _fs;
+
+  // Sets emcom.cr from "emcom.cr <value>" (trailing spaces are ignored). Returns nullptr, or an error.
+  const char* set(const char* config) {
+    while (*config == ' ') config++;
+    if (memcmp(config, "emcom.cr", 8) != 0 || (config[8] != ' ' && config[8] != 0)) return "unknown setting";
+    const char* v = &config[8];
+    while (*v == ' ') v++;
+    if (*v == 0) return "use: set emcom.cr <0|7|8>";
+    const char* end = &v[1];
+    while (*end == ' ') end++;
+    if (*end != 0 || (*v != '0' && *v != '7' && *v != '8')) return "bad value, 0 (off), 7 or 8";
+    _cr = *v - '0';
+    return nullptr;
+  }
+
+  // Saves the settings to EMCOM_FILE. False if it failed.
+  bool save() {
+    if (_fs == nullptr) return false;
+    File file = tableFileOpenWrite(_fs, EMCOM_FILE);
+    if (!file) return false;
+    char line[16];
+    sprintf(line, "emcom.cr %d", _cr);
+    bool ok = tableFileWriteLine(file, line);
+    file.close();
+    return ok;
+  }
 
   // writes 'minutes' as "Nh" when whole hours, else "Nm", eg. "24h", "90m". Returns the length.
   static int formatDuration(uint32_t minutes, char* dest) {
@@ -86,7 +119,53 @@ class EmergencyComms {
   }
 
 public:
-  EmergencyComms() : _level(0), _end_millis(0) { _alert[0] = 0; }
+  EmergencyComms() : _level(0), _end_millis(0), _cr(0), _fs(nullptr) { _alert[0] = 0; }
+
+  // Loads the saved settings, if there are any.
+  void begin(FILESYSTEM* fs) {
+    _fs = fs;
+    if (!fs->exists(EMCOM_FILE)) return;
+    File file = tableFileOpenRead(fs, EMCOM_FILE);
+    if (!file) return;
+    char line[32];
+    bool too_long;
+    while (tableFileReadLine(file, line, sizeof(line) - 1, too_long)) {
+      if (!too_long && line[0] != 0) set(line);   // a bad line keeps the default
+    }
+    file.close();
+  }
+
+  // The coding rate to use now on a radio normally at 'radio_cr': emcom.cr during an emergency if it's higher, else
+  // 'radio_cr'.
+  uint8_t codingRateFor(uint8_t radio_cr) const {
+    return _level != 0 && _cr > radio_cr ? _cr : radio_cr;
+  }
+
+  // CLI: 'set emcom.cr <0|7|8>' (saved) or 'get emcom.cr'. False if 'command' isn't one of these.
+  bool handleSetting(const char* command, char* reply) {
+    bool is_set = memcmp(command, "set ", 4) == 0;
+    if (!is_set && memcmp(command, "get ", 4) != 0) return false;
+    const char* config = &command[4];
+    while (*config == ' ') config++;
+    if (memcmp(config, "emcom.", 6) != 0) return false;
+    if (is_set) {
+      const char* err = set(config);
+      if (err != nullptr) sprintf(reply, "Err - %s", err);
+      else strcpy(reply, save() ? "OK" : "Err - set, but saving failed");
+    } else if (strcmp(config, "emcom.cr") == 0) {
+      sprintf(reply, "> %d", _cr);
+    } else {
+      strcpy(reply, "Err - unknown setting");
+    }
+    return true;
+  }
+
+  // 'config show': the settings as 'set' commands
+  void printSettings(Print& out) const {
+    char line[24];
+    sprintf(line, "set emcom.cr %d\n", _cr);
+    out.print(line);
+  }
 
   // the emergency level, 0 when there is none
   uint8_t getLevel() const { return _level; }

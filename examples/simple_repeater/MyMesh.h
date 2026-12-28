@@ -133,6 +133,10 @@ class MyMesh : public mesh::Mesh, public CommonCLICallbacks {
   float pending_bw;
   uint8_t pending_sf;
   uint8_t pending_cr;
+  float radio_freq, radio_bw;     // the radio params in use, but for tempradio and emcom.cr ('set radio' needs a reboot)
+  uint8_t radio_sf, radio_cr;
+  uint8_t active_cr;              // the coding rate in use: radio_cr, or emcom.cr during an emergency
+  unsigned long emcom_cr_at;      // when to change it, 0 = no change due
   int  matching_peer_indexes[MAX_CLIENTS];
 #if defined(WITH_RS232_BRIDGE)
   RS232Bridge bridge;
@@ -249,6 +253,9 @@ public:
   }
 
   void sendFloodScoped(const TransportKey& scope, mesh::Packet* pkt, uint32_t delay_millis, uint8_t path_hash_size);
+
+  void applyRadioPrefs();
+  void updateEmcomCodingRate();
 
   // CommonCLICallbacks
   void applyTempRadioParams(float freq, float bw, uint8_t sf, uint8_t cr, int timeout_mins) override;
