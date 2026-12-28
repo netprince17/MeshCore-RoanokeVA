@@ -4,6 +4,8 @@ Emergency comms mode lets a repeater switch to a different set of firewall rules
 Rules and channels for an emergency are set up ahead of time and marked with an emergency tier, `em:N`. They stay
 idle until an admin runs `emcom <level> <hours>`, and the repeater goes back to normal when the time runs out.
 
+The default firewall already contains emcom firewall rules, so the operator can use the emcom command as necessary.
+
 The level is 0 (no emergency) to 8. A higher level switches on more rules, for example `emcom 2 24` switches on everything marked
 `em:1` or `em:2`, for 24 hours.
 
