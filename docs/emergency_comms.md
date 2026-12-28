@@ -4,7 +4,7 @@ Emergency comms mode lets a repeater switch to a different set of firewall rules
 Rules and channels for an emergency are set up ahead of time and marked with an emergency tier, `em:N`. They stay
 idle until an admin runs `emcom <level> <hours>`, and the repeater goes back to normal when the time runs out.
 
-The level is 0 (no emergency) to 8. A higher level switches on more: `emcom 2 24` switches on everything marked
+The level is 0 (no emergency) to 8. A higher level switches on more rules, for example `emcom 2 24` switches on everything marked
 `em:1` or `em:2`, for 24 hours.
 
 ## Commands
@@ -44,8 +44,7 @@ interference. It's off (`0`) by default.
   a packet, and goes back when the emergency ends. The saved `set radio` settings don't change.
 - Repeaters and companions at other coding rates still hear this one, and it hears them: each packet's header says
   which rate it uses. Only this repeater's own transmissions change, so turn it on along a whole route to cover it.
-- It costs airtime: a 60-byte payload at SF7 / 62.5 kHz takes about 27% longer to send at 7 than at 5, and 40% longer
-  at 8. On a busy mesh that can cost more packets (collisions) than it saves.
+- It costs extra airtime: about 27% more airtime is used, but the extra error corrections may help cut through bad weather.
 - While it's on, RX airtime reads a bit high (`stats`, `alerts.airtime`): it's estimated with our own coding rate.
 - While `tempradio` is active it sets the coding rate, and `emcom.cr` applies once it ends.
 
@@ -63,33 +62,12 @@ The `emcom` reply shows the raised rate: `emcom 2, 23h 59m left, cr 7, em rules 
 
 `em:-` removes the setting. `en:0` still turns a rule off at every level.
 
-Example setup:
-
-```
-chanpol 0  ch:public       !em:1    # dropped during any emergency
-chanpol 1  ch:#emergency            # always listed
-chanpol 2  ch:#va          !em:3    # listed up to level 2
-chanpol 12 ch:#repeaters            # always listed
-chanpol 15 ch:#emcomops    em:1     # listed only during an emergency
-
-fw 6  nm:emchpol  !tl:chanpol ac:drop em:1                       # filters channels during any emergency (the default is em:3)
-fw 20 nm:chanlm1  hp:0-d2 tl:chantrk lb:8  lr:15s ac:fwd  !em:1   # the normal rate limit, off during an emergency
-fw 26 nm:emlm1    hp:0-7 tl:chantrk lb:20 lr:5s  ac:fwd  em:1    # a looser limit during an emergency
-```
-
-| Level | Rule 6 (channel filter) | Channels that get through |
-|---|---|---|
-| 0 | not checked | every channel |
-| 1-2 | checked | `#emergency`, `#va`, `#repeaters`, `#emcomops` |
-| 3+ | checked | `#emergency`, `#repeaters`, `#emcomops` |
-
 ## Default settings
 
 With these rules and the default channels, each level adds to the one below it:
 
 **Level 0** (normal mode, always active after a reboot)
-- No emergency rules are checked, and every channel gets through. Messages on `#emcom-local` need a region set, at this
-  level and every other: rule 19 `emcmloc` drops the ones without.
+- No emergency rules are checked, and every channel gets through. 
 - The normal rules apply: route and hop policy, advert and request limits, the `#wardriving` limit, channel rate
   limits and the distant caps.
 
@@ -110,7 +88,7 @@ With these rules and the default channels, each level adds to the one below it:
 **Level 3**
 - Rule 6 `emchpol` is checked: channel messages (text and data) on any channel not listed are dropped.
 - `#test`, `#testing` and `#bot` stop being listed (`!em:3`), so they're dropped at any distance too.
-- 21 channels get through: `public`, `#wx`, `#weather`, `#hamradio`, `#gmrs`, `#info`, `#emergency`, `#news`,
+- 21 channels installed by default: `public`, `#wx`, `#weather`, `#hamradio`, `#gmrs`, `#info`, `#emergency`, `#news`,
   `#va`, `#roanokeva`, `#cavespringva`, `#covingtonva`, `#swva`, `#southwestva`, `#newrivervalley`, `#valleymesh`,
   `#lynchburg`, `#emcom-local`, `#cavebot`, `#repeaters` and `#porchlight`.
 
@@ -157,13 +135,10 @@ These come from an admin's command, so they are sent at once: the 15 minutes of 
 
 ## How it works
 
-- A rule outside its levels is skipped as if it were disabled (`en:0`): one comparison per rule, no `fw cpu` time.
+- A rule outside its emcom level is skipped as if it were disabled (`en:0`).
   Nothing about the rule changes, so `fw save` during an emergency saves the rules as they normally are.
 - A channel outside its levels counts as not listed, for every rule with `tl:chanpol`.
-- Each rule keeps its tier in 4 spare bits of its flags (rules stay 36 bytes). Each channel policy entry has one
-  more byte (50 bytes).
-- An emergency lasts at most 72 hours, so a forgotten one ends on its own.
-- Switching on an emergency across the mesh means running `emcom` on each repeater.
+- An emergency lasts at most 72 hours, and will end automatically if not renewed.
 
 ## Files
 
