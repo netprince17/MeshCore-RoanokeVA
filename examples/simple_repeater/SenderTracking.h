@@ -27,7 +27,7 @@
   #define SENDER_TRACKING_BUCKETS   256      // ~8 records per bucket when full
 #endif
 
-#define SENDER_TRACKING_MAX_RULES       32     // rule slots a record can hold (5 bits in its link)
+#define SENDER_TRACKING_MAX_RULES       32     // sendtrk rules: numbers a record can hold (5 bits in its link)
 
 // Longest allowance, limit_burst x limit_recovery, in minutes (~22 days). Under half the 16-bit clock range by more
 // than SENDER_TRACKING_RECOVER_MINUTES, so any two clocks compare correctly across the wrap (the tree compares them).
@@ -55,7 +55,8 @@ class SenderTracking {
   uint16_t _clocks[SENDER_TRACKING_SIZE];           // repeater uptime in minutes when the allowance is full
                                                     // again: now, or ahead of now while recovering
   uint16_t _links[SENDER_TRACKING_SIZE];            // bits 0-10: the next record in its bucket (itself: the last),
-                                                    // bits 11-15: the firewall rule slot owning this clock
+                                                    // bits 11-15: the sendtrk number of the rule owning this
+                                                    // clock (FirewallTable numbers its sendtrk rules 0-31)
   uint32_t _used[(SENDER_TRACKING_SIZE + 31) / 32]; // bit per record: in use
 
   // index 1: bucket chains, by sender id
@@ -120,11 +121,11 @@ public:
     return ((uint32_t)key[0] << 24) | ((uint32_t)key[1] << 16) | ((uint32_t)key[2] << 8) | (uint32_t)key[3];
   }
 
-  // Firewall check (tl:sendtrk) for rule slot 'rule': LOOKUP_MATCH if the packet is over its sender's allowance
+  // Firewall check (tl:sendtrk) for sendtrk number 'rule': LOOKUP_MATCH if the packet is over its sender's allowance
   // of 'limit_burst', then 1 per 'limit_recovery' seconds (rounded up to whole minutes). Within it: the packet is
   // counted, LOOKUP_NO_MATCH. Adverts: the signed public key. Anon requests: the public key after the dest hash
   // (can't be verified). req / resp / txt / path: the source hash and first repeater hash (can't be verified).
-  // Other packet types, a payload too short, or a rule slot past SENDER_TRACKING_MAX_RULES: LOOKUP_NOT_HANDLED.
+  // Other packet types, a payload too short, or a number outside 0..SENDER_TRACKING_MAX_RULES-1: LOOKUP_NOT_HANDLED.
   // Expects Packet.h to be included first, as MyMesh.h does.
   TableLookupResult lookup(const mesh::Packet* packet, int rule, uint64_t uptime_millis, uint32_t limit_recovery,
                            uint8_t limit_burst) {
@@ -154,7 +155,7 @@ public:
   void recover(uint64_t uptime_millis) { recoverAll((uint32_t)(uptime_millis / 60000)); }
 
   // For 'fw senders': records in use, and record 'i' (0..SENDER_TRACKING_SIZE-1): false if it isn't in use, else its
-  // rule slot and minutes its clock is ahead of now (0: fully recovered, no limit in effect).
+  // sendtrk number and minutes its clock is ahead of now (0: fully recovered, no limit in effect).
   int getCount() const { return _count; }
   bool getRecord(int i, uint64_t uptime_millis, int& rule, int& ahead_minutes) const {
     if (i < 0 || i >= SENDER_TRACKING_SIZE || !isUsed(i)) return false;
@@ -176,10 +177,10 @@ public:
   }
 
   // For testing ('fw senders autofill'): adds up to 'n' made-up senders to free records, never replacing one, a rule
-  // at a time in turn: 'rule_count' rules, rule k is slot 'slots[k]', SENDER_FILL_* 'kinds[k]' and a window (lb x lr)
-  // of 'windows[k]' minutes. Each gets a random id of its kind and is active: a random 1..window minutes ahead of now,
-  // so some are maxed. A made-up id a rule already tracks is skipped. 'seed' starts the random numbers. Returns the
-  // records added.
+  // at a time in turn: 'rule_count' rules, rule k is sendtrk number 'slots[k]', SENDER_FILL_* 'kinds[k]' and a window
+  // (lb x lr) of 'windows[k]' minutes. Each gets a random id of its kind and is active: a random 1..window minutes
+  // ahead of now, so some are maxed. A made-up id a rule already tracks is skipped. 'seed' starts the random numbers.
+  // Returns the records added.
   int autofill(int n, int rule_count, const uint8_t* slots, const uint8_t* kinds, const uint16_t* windows,
                uint64_t uptime_millis, uint32_t seed) {
     if (rule_count <= 0) return 0;
@@ -205,7 +206,7 @@ public:
     return added;
   }
 
-  // forgets rule slot 'rule's clocks (the rule was replaced or removed)
+  // forgets sendtrk number 'rule's clocks (its rule was replaced or removed, or stopped using sendtrk)
   void forgetRule(int rule) {
     bool any = false;
     for (int i = 0; i < SENDER_TRACKING_SIZE; i++) {
@@ -216,16 +217,6 @@ public:
       any = true;
     }
     if (any) rebuildTree();
-  }
-
-  // moves the clocks of rule slots first..last to slot + delta (the rules moved, 'fw insert' / 'fw collapse').
-  // Only the rule bits change: the bucket (by sender id) and the tree (by clock) stay the same.
-  void moveRules(int first, int last, int delta) {
-    for (int i = 0; i < SENDER_TRACKING_SIZE; i++) {
-      if (!isUsed(i)) continue;
-      int rule = ruleOf(i);
-      if (rule >= first && rule <= last) setRule(i, rule + delta);
-    }
   }
 
 private:
@@ -332,7 +323,6 @@ private:
   uint16_t nextOf(uint16_t i) const { return _links[i] & 0x07FF; }
   int ruleOf(uint16_t i) const { return _links[i] >> 11; }
   void setNext(uint16_t i, uint16_t next) { _links[i] = (uint16_t)((_links[i] & 0xF800) | next); }
-  void setRule(uint16_t i, int rule) { _links[i] = (uint16_t)((rule << 11) | nextOf(i)); }
 
   bool isUsed(int i) const { return (_used[i >> 5] >> (i & 31)) & 1; }
   void setUsed(int i, bool used) {

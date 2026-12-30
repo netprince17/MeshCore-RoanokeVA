@@ -37,7 +37,7 @@
 // the hop distance settings fw.d1 - fw.d3 (HopDistance.h), saved in the same file.
 
 #ifndef FIREWALL_MAX_RULES
-  #define FIREWALL_MAX_RULES    32
+  #define FIREWALL_MAX_RULES    64
 #endif
 
 // FirewallRule::param_set bits: which fields are set (an unset field matches anything). 0 = empty slot.
@@ -75,6 +75,7 @@
 // FirewallRule::action: what a rule does with a packet it matches, once all its used checks pass
 #define FIREWALL_ACTION_DROP               0
 #define FIREWALL_ACTION_FORWARD            1
+#define FIREWALL_ACTION_COUNT              2      // ac:count: counts the match, then the next rule decides
 
 #define FIREWALL_NAME_LEN  8      // max characters in a rule name
 
@@ -113,10 +114,10 @@ static const char* const FIREWALL_DEFAULT_RULES[] = {
 
   // emcom 1+, drop adverts and bot channels further than d3 (10) hops away
   "nm:emadv      pt:adv     hp:>d3                                  ac:drop em:1",
-  "nm:emch1      pt:grptxt            ch:#wardriving                ac:drop em:1",
-  "nm:emch2      pt:grptxt  hp:>d3    ch:#test                      ac:drop em:1",
-  "nm:emch3      pt:grptxt  hp:>d3    ch:#testing                   ac:drop em:1",
-  "nm:emch4      pt:grptxt  hp:>d3    ch:#bot                       ac:drop em:1",
+  "nm:emch1                           ch:#wardriving                ac:drop em:1",
+  "nm:emch2                 hp:>d3    ch:#test                      ac:drop em:1",
+  "nm:emch3                 hp:>d3    ch:#testing                   ac:drop em:1",
+  "nm:emch4                 hp:>d3    ch:#bot                       ac:drop em:1",
 
   // emcom 2+, drop all packets further than d3 (10) hops away
   "nm:emhops3             hp:>d3                                    ac:drop em:2",
@@ -142,24 +143,48 @@ static const char* const FIREWALL_DEFAULT_RULES[] = {
   "nm:advlm3   pt:adv     hp:>d2      tl:sendtrk       lb:1  lr:3d  ac:drop",
 
   // track and restrict flooded anonymous requests: within d1 (4) hops, and within d2 (7)
-  "nm:anrqlm1  pt:anonreq hp:0-d1     tl:sendtrk       lb:30 lr:30m ac:drop",
-  "nm:anrqlm2  pt:anonreq hp:d1+-d2   tl:sendtrk       lb:30 lr:60m ac:drop",
+  "nm:anrqlm1  pt:anonreq hp:0-d1     tl:sendtrk       lb:50 lr:30m ac:drop",
+  "nm:anrqlm2  pt:anonreq hp:d1+-d2   tl:sendtrk       lb:50 lr:60m ac:drop",
 
   // track and restrict flooded requests: within d1 (4) hops, and within d2 (7)
-  "nm:reqlm1   pt:req     hp:0-d1     tl:sendtrk       lb:30 lr:30m ac:drop",
-  "nm:reqlm2   pt:req     hp:d1+-d2   tl:sendtrk       lb:30 lr:60m ac:drop",
+  "nm:reqlm1   pt:req     hp:0-d1     tl:sendtrk       lb:50 lr:30m ac:drop",
+  "nm:reqlm2   pt:req     hp:d1+-d2   tl:sendtrk       lb:50 lr:60m ac:drop",
 
-  // wardriving should be stopped locally
-  "nm:wrdrvlm  pt:grptxt  hp:3-63   ch:#wardriving                  ac:drop",
+  // track and restrict flooded path replies: within d1 (4) hops, and within d2 (7)
+  "nm:pathlm1  pt:path    hp:0-d1     tl:sendtrk       lb:50 lr:30m ac:drop",
+  "nm:pathlm2  pt:path    hp:d1+-d2   tl:sendtrk       lb:50 lr:60m ac:drop",
+
+  // track and restrict flooded txt packets: within d1 (4) hops, and within d2 (7)
+  "nm:txtlm1   pt:txt     hp:0-d1     tl:sendtrk       lb:50 lr:30m ac:drop",
+  "nm:txtlm2   pt:txt     hp:d1+-d2   tl:sendtrk       lb:50 lr:60m ac:drop",
+
+  // track and restrict flooded responses: within d1 (4) hops, and within d2 (7)
+  "nm:resplm1  pt:resp    hp:0-d1     tl:sendtrk       lb:50 lr:30m ac:drop",
+  "nm:resplm2  pt:resp    hp:d1+-d2   tl:sendtrk       lb:50 lr:60m ac:drop",
+
+  // wardriving messages should not travel out of the local area
+  "nm:wrdrvlm             hp:3-63   ch:#wardriving                  ac:drop",
+
+  // require region on emcom-local channel messages
   "nm:emcmloc             rg:*      ch:#emcom-local                 ac:drop",
 
   // limit distant messages to each channel (further than d2 (7) hops), prioritize local messages
-  "nm:chanlm1             hp:0-d2     tl:chantrk       lb:8  lr:15s ac:fwd",
-  "nm:chanlm2             hp:>d2      tl:chantrk       lb:6  lr:15s ac:drop",
+  // (keep grpdata separate here to prevent hidden DOS to messages)
+  "nm:chanlm1  pt:grptxt  hp:0-d2     tl:chantrk        lb:8 lr:15s ac:fwd",
+  "nm:chanlm2  pt:grptxt  hp:>d2      tl:chantrk        lb:6 lr:15s ac:drop",
+  "nm:chanlm3  pt:grpdata hp:>d1      tl:chantrk        lb:3 lr:15s ac:drop",
 
-  // total cap on distant tracking tables, further than d2 (7) hops (chantrk and sendtrk can be abused)
-  "nm:chandos1 pt:grptxt  hp:>d2      tl:pkttrk        ls:0 lb:10 lr:6s ac:drop",
-  "nm:senddos1 pt:adv     hp:>d2      tl:pkttrk        ls:1 lb:8  lr:5s ac:drop",
+  // denial of service (dos) limits
+  "nm:grtxdos1 pt:grptxt  hp:>d2      tl:pkttrk    ls:0 lb:5 lr:3s ac:drop",
+  "nm:grdtdos1 pt:grpdata hp:>d1      tl:pkttrk    ls:1 lb:5 lr:6s ac:drop",
+
+  "nm:advdos1  pt:adv     hp:>d1      tl:pkttrk    ls:2 lb:5 lr:6s ac:drop",
+  "nm:anrqdos1 pt:anonreq hp:>d1      tl:pkttrk    ls:3 lb:5 lr:6s ac:drop",
+  "nm:reqdos1  pt:req     hp:>d1      tl:pkttrk    ls:4 lb:5 lr:6s ac:drop",
+  "nm:pathdos1 pt:path    hp:>d1      tl:pkttrk    ls:5 lb:5 lr:6s ac:drop",
+  "nm:txtdos1  pt:txt     hp:>d1      tl:pkttrk    ls:6 lb:5 lr:6s ac:drop",
+  "nm:respdos1 pt:resp    hp:>d1      tl:pkttrk    ls:7 lb:5 lr:6s ac:drop",
+  "nm:ackdos1  pt:ack     hp:>d1      tl:pkttrk    ls:8 lb:5 lr:6s ac:drop",
 
   // accept remaining traffic
   "nm:acptfld  rt:flood                                             ac:fwd",
@@ -196,14 +221,14 @@ struct FirewallRule {
   uint16_t region_id;              // RegionEntry::id the packet must be in, 0 = '*' (un-scoped flood packets)
 
   // rule action
-  uint8_t  action;                 // FIREWALL_ACTION_DROP or FIREWALL_ACTION_FORWARD
+  uint8_t  action;                 // FIREWALL_ACTION_DROP, FIREWALL_ACTION_FORWARD or FIREWALL_ACTION_COUNT
   uint8_t  hop_max;                // highest hop count the rule applies to (hp), hop_min-63
 
   // packet stats
   uint32_t match_count;            // times this rule has taken action (runtime counter, not a setting)
 };
 static_assert(sizeof(FirewallRule) == 36, "firewall rule must stay 36 bytes");
-static_assert(FIREWALL_MAX_RULES <= SENDER_TRACKING_MAX_RULES, "sender tracking keeps rule slots in 5 bits");
+static_assert(SENDER_TRACKING_MAX_RULES <= 32, "nextSenderNumber() keeps a bit per sendtrk number");
 static_assert(FIREWALL_CHANNEL_NAMES <= 32, "isPacketAllowedForward() keeps a bit per channel name");
 static_assert(FIREWALL_MAX_RULES < FIREWALL_LOG_OLD_RULE, "the firewall log keeps rule slots in 8 bits");
 static_assert(FIREWALL_LOG_TABLE_ROUTEPOL == FIREWALL_LOOKUP_ROUTE_POLICY && FIREWALL_LOG_TABLE_HOPPOL == FIREWALL_LOOKUP_HOP_POLICY
@@ -216,6 +241,9 @@ class FirewallTable : private TableCli {
   FirewallRule _rules[FIREWALL_MAX_RULES];   // rules in slot order, empty slots (param_set 0) anywhere
   FirewallChannelName _channel_names[FIREWALL_CHANNEL_NAMES];   // channels named in rules (ch:#name, ch:public)
   SenderTracking _senders;                   // allowances per sender, for rules with FIREWALL_LOOKUP_SENDER_TRACKING
+  uint8_t _sender_numbers[FIREWALL_MAX_RULES];   // per slot: its sendtrk number + 1 (0 = none), the rule's clocks
+                                                 // in _senders. Each sendtrk rule holds one of the
+                                                 // SENDER_TRACKING_MAX_RULES numbers, so up to 32 rules use sendtrk
   ChannelTracking _channels;                 // allowances per channel, for rules with FIREWALL_LOOKUP_CHANNEL_TRACKING
   PacketTracking<PACKET_TRACKING_SLOTS> _packets;   // numbered allowances, for rules with FIREWALL_LOOKUP_PACKET_TRACKING
   RoutePolicy _route_policy;                 // repeater routes, for rules with FIREWALL_LOOKUP_ROUTE_POLICY
@@ -233,7 +261,7 @@ class FirewallTable : private TableCli {
   char _skipped_note[48];                    // the first one skipped, eg. "rule 5: unknown region us-vx"
 
 public:
-  FirewallTable(): _rules(), _channel_names(), _fs(nullptr), _regions(nullptr), _unknown_region(false), _skipped(0) {
+  FirewallTable(): _rules(), _channel_names(), _sender_numbers(), _fs(nullptr), _regions(nullptr), _unknown_region(false), _skipped(0) {
     _skipped_note[0] = 0;
     _hop_policy.setDistances(&_dist);
   }   // _rules() zero-fills: every slot starts empty
@@ -355,7 +383,8 @@ public:
   ChannelPolicy* getChannelPolicy() { return &_channel_policy; }
 
   // Checks a flood packet against the rules in slot order. The first rule whose set fields all match decides:
-  // returns true for fwd, false for drop (its match_count goes up). No rule decides: false.
+  // returns true for fwd, false for drop (its match_count goes up). A count rule's match_count goes up, and the
+  // next rules decide. No rule decides: false.
   // Expects Packet.h and RegionMap.h to be included first, as MyMesh.h does.
 
   bool isPacketAllowedForward(const mesh::Packet* packet, const RegionEntry* region, uint64_t uptime_millis,
@@ -451,7 +480,7 @@ public:
           result = _hop_policy.lookup(packet, hop_count, hop_entry);
           log_key = hop_entry;
         } else if (r->table_lookup == FIREWALL_LOOKUP_SENDER_TRACKING) {   // sender over lb / lr (this rule's clock)
-          result = _senders.lookup(packet, i, uptime_millis, r->limit_recovery, r->limit_burst);
+          result = _senders.lookup(packet, senderNumber(i), uptime_millis, r->limit_recovery, r->limit_burst);
           if (result != LOOKUP_NOT_HANDLED) log_key = SenderTracking::logKeyOf(packet);
         } else if (r->table_lookup == FIREWALL_LOOKUP_CHANNEL_TRACKING) {  // channel over lb / lr
           result = _channels.lookup(packet, uptime_millis, r->limit_recovery, r->limit_burst);
@@ -478,11 +507,12 @@ public:
         }
       }
 
-      // all used checks passed: this rule decides, using its action
+      // all used checks passed: the rule matches. A count rule only counts it; fwd and drop rules decide.
       r->match_count++;
       if (route_slot >= 0) _route_policy.addMatch(route_slot);
       if (hop_entry >= 0) _hop_policy.addMatch(hop_entry);
       if (channel_slot >= 0) _channel_policy.addMatch(channel_slot);
+      if (r->action == FIREWALL_ACTION_COUNT) continue;   // counted only: the next rules decide
       if (r->action != FIREWALL_ACTION_FORWARD) {
         _log.add(uptime_millis, i, packet_type, packet->getRouteType(), packet->getPathHashSize(), hop_count,
                  log_table, log_key);
@@ -502,7 +532,7 @@ public:
   //   nm:<name, 8>  pt:<type name|0-15>  hp:<N|A-B|<N|>N, N 0-63, dN or dN+>  rb:<1-3>
   //   rt:<tflood|flood|direct|tdirect|0-3>
   //   ch:<hex|#name|public>  rg:<region name|*>  lb:<0-255>  lr:<N minutes | Ns | Nm | Nh | Nd>
-  //   tl:<routepol|hoppol|chanpol|sendtrk|chantrk|pkttrk>  ls:<0-15>  ac:<drop|fwd>  en:<0|1, default 1>
+  //   tl:<routepol|hoppol|chanpol|sendtrk|chantrk|pkttrk>  ls:<0-15>  ac:<drop|fwd|count>  en:<0|1, default 1>
   //   em:<1-8>
   // A '!' before pt, hp, rb, rt, ch, rg, tl or em negates the field (!pt:adv); giving the field again without '!'
   // (or unsetting it) ends that. Not !pt with tl:sendtrk.
@@ -662,8 +692,10 @@ public:
           r.action = FIREWALL_ACTION_DROP;
         } else if (isWord(v, v_len, "fwd")) {
           r.action = FIREWALL_ACTION_FORWARD;
+        } else if (isWord(v, v_len, "count")) {
+          r.action = FIREWALL_ACTION_COUNT;
         } else {
-          return "bad ac value, drop or fwd";
+          return "bad ac value, drop, fwd or count";
         }
         has_action = true;
 
@@ -709,14 +741,14 @@ public:
     if (r.param_set == 0) {
       if (any_field) return "rule needs a match or check field";   // eg. only nm / ac
       _rules[number] = FirewallRule();   // empty config: empty slot
-      _senders.forgetRule(number);
+      releaseSenderNumber(number);
       _log.forgetRule(number);           // its log entries are kept, as from an old rule
 #if FIREWALL_CPU_ENABLED
       _cpu.forgetRule(number);
 #endif
       return nullptr;
     }
-    if (from_empty && !has_action) return "ac needed, drop or fwd";
+    if (from_empty && !has_action) return "ac needed, drop, fwd or count";
 
     // limit: checked on the whole rule, as tl, lb, lr and ls can be set in different calls. lb / lr go with a
     // tracking table, ls with pkttrk. sendtrk's 16-bit clocks count minutes, so its window is limited.
@@ -750,13 +782,26 @@ public:
       return "rule too long, use shorter ch or rg names";
     }
 
+    // a sendtrk rule needs a sendtrk number for its clocks: the one the slot holds, or a free one
+    bool sender_tracking = isSenderTracking(&r);
+    int sender_number = senderNumber(number);
+    if (sender_tracking && sender_number < 0) {
+      sender_number = nextSenderNumber();
+      if (sender_number < 0) return "too many tl:sendtrk rules, at most 32";
+    }
+
     if (reset) {   // a new rule: its sender clocks start over (field edits keep them)
       r.match_count = 0;
-      _senders.forgetRule(number);
+      forgetSenders(number);
       _log.forgetRule(number);   // the old rule's log entries aren't the new rule's drops
 #if FIREWALL_CPU_ENABLED
       _cpu.forgetRule(number);   // as match_count
 #endif
+    }
+    if (sender_tracking) {
+      _sender_numbers[number] = (uint8_t)(sender_number + 1);
+    } else {
+      releaseSenderNumber(number);   // stopped using sendtrk (if it did): its clocks are forgotten
     }
     _rules[number] = r;
     return nullptr;
@@ -776,6 +821,7 @@ public:
   // empties every slot (and forgets every sender clock, empties the firewall log and the CPU counts)
   void clear() {
     for (int i = 0; i < FIREWALL_MAX_RULES; i++) _rules[i] = FirewallRule();
+    memset(_sender_numbers, 0, sizeof(_sender_numbers));
     _senders.clear();
     _log.clear();
 #if FIREWALL_CPU_ENABLED
@@ -890,10 +936,7 @@ public:
       if (name[0] == 0) return sprintf(dest, "%d", r->table_lookup);
       return sprintf(dest, "%s", name);
     }
-    if (isKey(key, "ac")) {
-      if (r->action == FIREWALL_ACTION_FORWARD) return sprintf(dest, "fwd");
-      return sprintf(dest, "drop");
-    }
+    if (isKey(key, "ac")) return sprintf(dest, "%s", actionName(r->action));
     if (isKey(key, "en")) return sprintf(dest, "%d", isEnabled(r) ? 1 : 0);
     if (isKey(key, "em")) {
       uint8_t tier = ruleEmcom(r) & EMCOM_TIER_MASK;
@@ -994,7 +1037,7 @@ public:
   void printCounts(Print& out, bool enabled) const {
     out.print(enabled ? "firewall on\n" : "firewall off\n");
     char line[64];
-    sprintf(line, "%-11s %-4s %10s\n", "rule", "ac", "matches");
+    sprintf(line, "%-11s %-5s %10s\n", "rule", "ac", "matches");
     out.print(line);
     int rules = 0;
     for (int i = 0; i < FIREWALL_MAX_RULES; i++) {
@@ -1004,8 +1047,7 @@ public:
       if (name[0] == 0) name = "?";
       char notes[16];
       formatNotes(r, "  ", notes);
-      sprintf(line, "%2d %-8s %-4s %10lu%s\n", i, name, r->action == FIREWALL_ACTION_FORWARD ? "fwd" : "drop",
-              (unsigned long)r->match_count, notes);
+      sprintf(line, "%2d %-8s %-5s %10lu%s\n", i, name, actionName(r->action), (unsigned long)r->match_count, notes);
       out.print(line);
       rules++;
     }
@@ -1016,13 +1058,12 @@ public:
   //   senders: <tracked> tracked, <in use>/<size> records, <n> replaced since clear
   //   one line per sendtrk rule: slot, name, tracked, maxed (its next packet would be dropped), dropped (the
   //   rule's match count), window (lb x lr)
-  //   left over from old rules: <n>   (clocks of slots that no longer hold a sendtrk rule)
   // tracked: clocks still in effect. replaced: records whose limits were lost early, as the table was full.
   void printSenders(Print& out, uint64_t uptime_millis) {
-    int tracked[FIREWALL_MAX_RULES];
-    int maxed[FIREWALL_MAX_RULES];
-    int total, left_over;
-    countSenders(uptime_millis, tracked, maxed, total, left_over);
+    uint16_t tracked[FIREWALL_MAX_RULES];
+    uint16_t maxed[FIREWALL_MAX_RULES];
+    int total;
+    countSenders(uptime_millis, tracked, maxed, total);
 
     char line[160];   // a rule line with both notes: ~135
     sprintf(line, "senders: %d tracked, %d/%d records, %lu replaced since clear\n", total, _senders.getCount(),
@@ -1038,20 +1079,20 @@ public:
       if (name[0] == 0) name = "?";
       char window[16];
       formatWindow(senderWindowMinutes(r), window);
-      // dropped: the rule's match count (an ac:fwd rule forwards those packets instead: marked "fwd"; a !tl:sendtrk
-      // rule counts the packets within their allowance: marked "within")
+      // dropped: the rule's match count (an ac:fwd rule forwards those packets instead: marked "fwd"; an ac:count
+      // rule only counts them: marked "count"; a !tl:sendtrk rule counts the packets within their allowance: marked
+      // "within")
       bool within = (r->negate_set & FIREWALL_HAS_TABLE_LOOKUP) != 0;
       char notes[16];
       formatNotes(r, "  ", notes);
       sprintf(line, "%2d %-8s %8d %9d %9lu  %s%s%s%s\n", i, name, tracked[i], maxed[i], (unsigned long)r->match_count,
               window, notes, within ? "  (within: packets within their allowance)" : "",
-              r->action == FIREWALL_ACTION_FORWARD ? "  (fwd: forwarded, not dropped)" : "");
+              r->action == FIREWALL_ACTION_FORWARD ? "  (fwd: forwarded, not dropped)"
+              : r->action == FIREWALL_ACTION_COUNT ? "  (count: counted, not dropped)" : "");
       out.print(line);
       rules++;
     }
     if (rules == 0) out.print("no sendtrk rules\n");
-    sprintf(line, "left over from old rules: %d\n", left_over);
-    out.print(line);
   }
 
 #if FIREWALL_CPU_ENABLED
@@ -1184,17 +1225,21 @@ public:
       sprintf(reply, "Err - %s", err);
       return true;
     }
-    int n = sprintf(reply, "OK - not saved (fw save)");
-    int empty = 0;
+    int n = sprintf(reply, "OK - not saved (fw save), rules ");
+    int prefix = n;   // the rules part is left out if no rule is listed
+    int list = 0;
     for (int i = 0; i < FIREWALL_MAX_RULES; i++) {
       const FirewallRule* r = getRule(i);
       if (r == nullptr || !(r->param_set & FIREWALL_HAS_HOP_COUNT)) continue;
       int lo, hi;
       if (hopRange(r, lo, hi)) continue;
-      n += sprintf(&reply[n], "%s%d", empty == 0 ? ", rules " : ",", i);
-      empty++;
+      list = addSlotToList(&reply[prefix], list, i, TABLE_REPLY_MAX - prefix - 14);   // room for " match no hops"
     }
-    if (empty > 0) sprintf(&reply[n], " match no hops");
+    if (list > 0) {
+      strcpy(&reply[prefix + list], " match no hops");
+    } else {
+      reply[prefix - 8] = 0;   // no ", rules "
+    }
     return true;
   }
 
@@ -1221,10 +1266,11 @@ public:
   //   fw senders autofill [n] fills free records (or n of them) with made-up active senders, for testing
   //   fw senders<p>          page p of the sender tracking table (tl:sendtrk): senders still tracked (limits in
   //                          effect), then "slot name tracked/maxed (dropped)" per sendtrk rule, maxed: senders whose
-  //                          next packet would be dropped, dropped: the rule's match count. 'uptime_millis': now.
+  //                          next packet would be dropped, dropped: the rule's match count ("fwd" / "count" after it on a rule that
+  //                          doesn't drop). 'uptime_millis': now.
   //   fw log [<n>|-]         the firewall log, serial console only: handled by MyMesh (printLog())
   //   fw log<p> [<n>|-]      page p of FIREWALL_LOG_PAGE_ENTRIES logged drops, newest first (of rule n, or with no
-  //                          rule matched): "drops: <since boot>" (or "rule <n> <name>: <its drops> drops", "no
+  //                          rule matched): "drops: <since boot>" (or "rule <n> <name>: <its match count> drops|matches", "no
   //                          rule: <n> drops"), then "<age> <slot> <type> <hops> <key>" lines (no slot when
   //                          filtered), the key without its label (see formatLogPage())
   //   fw log csv [<n>|-]     the firewall log as CSV, serial console only: handled by MyMesh (printLogCsv())
@@ -1624,7 +1670,7 @@ private:
       for (int i = 0; i < FIREWALL_MAX_RULES; i++) {
         const FirewallRule* r = getRule(i);
         if (r == nullptr || (int)strlen(r->name) != len || memcmp(r->name, name, len) != 0) continue;
-        list = addSlotToList(&reply[n], list, i);
+        list = addSlotToList(&reply[n], list, i, TABLE_REPLY_MAX - n - 16);   // room for ", use the number"
       }
       strcpy(&reply[n + list], ", use the number");
     }
@@ -1684,7 +1730,8 @@ private:
           continue;   // a packet type the table doesn't track
         }
       }
-      slots[count] = (uint8_t)i;
+      if (senderNumber(i) < 0) continue;   // never: every sendtrk rule holds a number
+      slots[count] = (uint8_t)senderNumber(i);
       kinds[count] = kind;
       windows[count] = (uint16_t)window;
       count++;
@@ -1699,28 +1746,55 @@ private:
   }
 
   // Counts the sender clocks still in effect (ahead of now, after moving clocks long behind up to now): 'total',
-  // per rule slot 'tracked' and 'maxed' (its next packet would be over the rule's limit), and 'left_over' (clocks
-  // of slots that no longer hold a sendtrk rule).
-  void countSenders(uint64_t uptime_millis, int tracked[FIREWALL_MAX_RULES], int maxed[FIREWALL_MAX_RULES],
-                    int& total, int& left_over) {
+  // per rule slot 'tracked' and 'maxed' (its next packet would be over the rule's limit).
+  void countSenders(uint64_t uptime_millis, uint16_t tracked[FIREWALL_MAX_RULES], uint16_t maxed[FIREWALL_MAX_RULES],
+                    int& total) {
+    int8_t slot_of[SENDER_TRACKING_MAX_RULES];   // per sendtrk number: the slot holding it, -1 = none
+    memset(slot_of, -1, sizeof(slot_of));
+    for (int i = 0; i < FIREWALL_MAX_RULES; i++) {
+      if (_sender_numbers[i] != 0) slot_of[_sender_numbers[i] - 1] = (int8_t)i;
+    }
     _senders.recover(uptime_millis);
     total = 0;
-    left_over = 0;
     for (int i = 0; i < FIREWALL_MAX_RULES; i++) tracked[i] = maxed[i] = 0;
     for (int i = 0; i < SENDER_TRACKING_SIZE; i++) {
-      int rule, ahead;
-      if (!_senders.getRecord(i, uptime_millis, rule, ahead)) continue;   // not in use
-      if (ahead == 0 || rule >= FIREWALL_MAX_RULES) continue;   // fully recovered: no limit in effect
+      int number, ahead;
+      if (!_senders.getRecord(i, uptime_millis, number, ahead)) continue;   // not in use
+      if (ahead == 0) continue;   // fully recovered: no limit in effect
       total++;
-      const FirewallRule* r = getRule(rule);
-      if (r == nullptr || !isSenderTracking(r)) {   // left over from an old rule
-        left_over++;
-        continue;
-      }
-      tracked[rule]++;
+      int slot = (number >= 0 && number < SENDER_TRACKING_MAX_RULES) ? slot_of[number] : -1;
+      const FirewallRule* r = getRule(slot);
+      if (r == nullptr || !isSenderTracking(r)) continue;   // never: a freed number's clocks are forgotten
+      tracked[slot]++;
       uint32_t lr = (r->limit_recovery + 59) / 60;   // whole minutes, as SenderTracking counts
-      if ((uint32_t)ahead + lr > senderWindowMinutes(r)) maxed[rule]++;
+      if ((uint32_t)ahead + lr > senderWindowMinutes(r)) maxed[slot]++;
     }
+  }
+
+  // the sendtrk number (SenderTracking's rule number) slot 'number' holds, or -1 if none
+  int senderNumber(int number) const { return (int)_sender_numbers[number] - 1; }
+
+  // a sendtrk number no slot holds, or -1 if all SENDER_TRACKING_MAX_RULES are taken
+  int nextSenderNumber() const {
+    uint32_t used = 0;
+    for (int i = 0; i < FIREWALL_MAX_RULES; i++) {
+      if (_sender_numbers[i] != 0) used |= 1UL << (_sender_numbers[i] - 1);
+    }
+    for (int n = 0; n < SENDER_TRACKING_MAX_RULES; n++) {
+      if (!(used & (1UL << n))) return n;
+    }
+    return -1;
+  }
+
+  // forgets slot 'number's sender clocks, if it holds a sendtrk number (which it keeps)
+  void forgetSenders(int number) {
+    if (senderNumber(number) >= 0) _senders.forgetRule(senderNumber(number));
+  }
+
+  // forgets slot 'number's sender clocks and frees its sendtrk number, if it holds one
+  void releaseSenderNumber(int number) {
+    forgetSenders(number);
+    _sender_numbers[number] = 0;
   }
 
   // Writes a window in minutes as days, hours and minutes, eg. "3d", "10h", "2h30m". Returns the length.
@@ -1737,12 +1811,12 @@ private:
   // they all are (a new sender then replaces the one closest to fully recovered, so its limits are lost early), then
   // "# rule tracked/maxed (dropped)", then page 'page' of the sendtrk rules, "<slot> <name> <tracked>/<maxed>
   // (<dropped>)": maxed: senders whose next packet would be dropped, dropped: the rule's match count (" fwd" after
-  // it for an ac:fwd rule, which forwards them). "..." on its own line: a later page has rules.
+  // it for an ac:fwd rule, which forwards them, " count" for an ac:count rule, which only counts them). "..." on its own line: a later page has rules.
   void formatSenders(int page, uint64_t uptime_millis, char* reply) {
-    int tracked[FIREWALL_MAX_RULES];
-    int maxed[FIREWALL_MAX_RULES];
-    int total, left_over;
-    countSenders(uptime_millis, tracked, maxed, total, left_over);
+    uint16_t tracked[FIREWALL_MAX_RULES];
+    uint16_t maxed[FIREWALL_MAX_RULES];
+    int total;
+    countSenders(uptime_millis, tracked, maxed, total);
 
     int n = sprintf(reply, "senders: %d/%d", total, SENDER_TRACKING_SIZE);
     if (total >= SENDER_TRACKING_SIZE) n += sprintf(&reply[n], " (overwriting)");
@@ -1766,11 +1840,13 @@ private:
       char item[64];
       char notes[16];
       formatNotes(r, " ", notes);
-      // dropped: the rule's match count (an ac:fwd rule forwards those packets instead: marked "fwd"; a !tl:sendtrk
-      // rule counts the packets within their allowance: marked "within")
+      // dropped: the rule's match count (an ac:fwd rule forwards those packets instead: marked "fwd"; an ac:count
+      // rule only counts them: marked "count"; a !tl:sendtrk rule counts the packets within their allowance: marked
+      // "within")
       int len = sprintf(item, "%d %s %d/%d (%lu%s%s)%s", i, name, tracked[i], maxed[i], (unsigned long)r->match_count,
                         (r->negate_set & FIREWALL_HAS_TABLE_LOOKUP) ? " within" : "",
-                        r->action == FIREWALL_ACTION_FORWARD ? " fwd" : "", notes);
+                        r->action == FIREWALL_ACTION_FORWARD ? " fwd"
+                        : r->action == FIREWALL_ACTION_COUNT ? " count" : "", notes);
       n = addLine(reply, n, item, len, more);
       shown++;
     }
@@ -1851,14 +1927,16 @@ private:
     return filter == FIREWALL_LOG_FILTER_ALL || e->rule == filter;
   }
 
-  // Writes the since-boot count for 'filter': "drops: <n>", "rule <n> <name>: <its drops> drops" (its match count),
-  // or "no rule: <n> drops". Returns the length.
+  // Writes the since-boot count for 'filter': "drops: <n>", "rule <n> <name>: <n> drops" (its match count; "matches"
+  // for a fwd or count rule, which drops nothing), or "no rule: <n> drops". Returns the length.
   int formatLogTotal(int filter, char* dest) const {
     if (filter == FIREWALL_LOG_FILTER_ALL) return sprintf(dest, "drops: %lu", (unsigned long)_log.getTotal());
     if (filter == FIREWALL_LOG_NO_RULE) return sprintf(dest, "no rule: %lu drops", (unsigned long)_log.getNoRuleTotal());
     const FirewallRule* r = getRule(filter);
     const char* name = (r != nullptr && r->name[0] != 0) ? r->name : "?";
-    return sprintf(dest, "rule %d %s: %lu drops", filter, name, r != nullptr ? (unsigned long)r->match_count : 0UL);
+    bool drops = r == nullptr || r->action == FIREWALL_ACTION_DROP;
+    return sprintf(dest, "rule %d %s: %lu %s", filter, name, r != nullptr ? (unsigned long)r->match_count : 0UL,
+                   drops ? "drops" : "matches");
   }
 
   // Writes an entry's payload type name (its number if it has none). Returns the length.
@@ -2027,9 +2105,10 @@ private:
     }
     for (int i = free_slot; i > number; i--) _rules[i] = _rules[i - 1];
     _rules[number] = FirewallRule();
-    _senders.forgetRule(free_slot);                  // left over from an old rule there, if any
-    _senders.moveRules(number, free_slot - 1, 1);   // sender clocks move with their rules
-    _log.forgetRule(free_slot);                      // as the sender clocks
+    // free_slot was empty, so held no sendtrk number: the moved slots' numbers (and clocks) move with their rules
+    for (int i = free_slot; i > number; i--) _sender_numbers[i] = _sender_numbers[i - 1];
+    _sender_numbers[number] = 0;
+    _log.forgetRule(free_slot);                      // left over from an old rule there, if any
     _log.moveRules(number, free_slot - 1, 1);
 #if FIREWALL_CPU_ENABLED
     _cpu.moveRules(number, free_slot - 1, 1);       // over the empty free_slot
@@ -2054,9 +2133,10 @@ private:
     }
     for (int i = number; i < FIREWALL_MAX_RULES - 1; i++) _rules[i] = _rules[i + 1];
     _rules[FIREWALL_MAX_RULES - 1] = FirewallRule();
-    _senders.forgetRule(number);                                // left over from an old rule there, if any
-    _senders.moveRules(number + 1, FIREWALL_MAX_RULES - 1, -1);   // sender clocks move with their rules
-    _log.forgetRule(number);                                    // as the sender clocks
+    // 'number' was empty, so held no sendtrk number: the later slots' numbers (and clocks) move with their rules
+    for (int i = number; i < FIREWALL_MAX_RULES - 1; i++) _sender_numbers[i] = _sender_numbers[i + 1];
+    _sender_numbers[FIREWALL_MAX_RULES - 1] = 0;
+    _log.forgetRule(number);                                    // left over from an old rule there, if any
     _log.moveRules(number + 1, FIREWALL_MAX_RULES - 1, -1);
 #if FIREWALL_CPU_ENABLED
     _cpu.moveRules(number + 1, FIREWALL_MAX_RULES - 1, -1);      // over the empty slot 'number'
@@ -2268,6 +2348,13 @@ private:
     }
     id = region->id;
     return nullptr;
+  }
+
+  // ac name of a FIREWALL_ACTION_*
+  static const char* actionName(uint8_t action) {
+    if (action == FIREWALL_ACTION_FORWARD) return "fwd";
+    if (action == FIREWALL_ACTION_COUNT) return "count";
+    return "drop";
   }
 
   // tl name of a FIREWALL_LOOKUP_* table, or "" if it has none

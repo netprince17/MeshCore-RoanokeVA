@@ -75,9 +75,9 @@ With these rules and the default channels, each level adds to the one below it:
 
 **Level 1**
 - Rule 0 `emadv` is checked: adverts that have passed 11 or more repeaters are dropped.
-- Rule 1 is checked: channel messages on `#wardriving` are dropped at any distance.
-- Rules 2-4 are checked: channel messages on `#test`, `#testing` and `#bot` that have passed 11 or more repeaters are
-  dropped.
+- Rule 1 is checked: channel messages and data on `#wardriving` are dropped at any distance.
+- Rules 2-4 are checked: channel messages and data on `#test`, `#testing` and `#bot` that have passed 11 or more
+  repeaters are dropped.
 - The channel policy table isn't checked yet, so every other channel gets through, listed or not.
 - DMs, requests, nearer adverts and everything else are unaffected.
 
@@ -110,7 +110,7 @@ With these rules and the default channels, each level adds to the one below it:
 
 **At every level**
 - The normal rules still run on what the emergency rules let through: the hop policy limits, the `chanlm1` /
-  `chanlm2` rate limits and the `chandos1` / `senddos1` caps.
+  `chanlm2` rate limits and the total caps (`grtxdos1`, `advdos1` and the others).
 - Direct-routed packets, such as replies sent back along a known path, are never checked by the firewall, so no
   level affects them.
 - With `fw.enabled 0` the level is still set but does nothing (the `emcom` reply adds ` (firewall off)`).

@@ -31,16 +31,15 @@
 #define HOP_POLICY_HELP  "hoppol [name:max|name]|show<p>|clear|setdefault|save|reload|unsave"
 
 // Default limits (loadDefaults(), when none are saved, or 'hoppol setdefault'): "name:max" pairs, entries not
-// named have no limit. nullptr ends the list. d2 (7) and d3 (10) are the hop distance settings (HopDistance.h).
+// named have no limit. nullptr ends the list. d2 (7) is a hop distance setting (HopDistance.h).
 static const char* const HOP_POLICY_DEFAULT_LIMITS[] = {
   "req:d2",
   "anonreq:d2",
   "resp:d2",
-  "path:d3",
-  "ack:d3",
-  "txt:d3",
-  "trace:16",
-  "grpdata:d2",
+  "path:d2",
+  "ack:d2",
+  "txt:d2",
+  "trace:14",
   "multi:d2",
   "ctrl:1",
   "raw:d2",

@@ -35,10 +35,19 @@ protected:
     return n;
   }
 
-  // Adds slot 'i' to a slot list being written at reply[n] (eg. "0,1,2"). Returns the new length.
-  static int addSlotToList(char* reply, int n, int i) {
-    if (n == 0) return sprintf(reply, "%d", i);
-    return n + sprintf(&reply[n], ",%d", i);
+  // Adds slot 'i' to a slot list being written at reply[n] (eg. "0,1,2"). The list stays within 'max' characters:
+  // when the next slot doesn't fit, it ends with ",..." and later slots are left out (there's no command yet to
+  // show them). Returns the new length.
+  static int addSlotToList(char* reply, int n, int i, int max = TABLE_REPLY_MAX) {
+    if (n >= 3 && strcmp(&reply[n - 3], "...") == 0) return n;   // already cut short
+    char item[8];
+    int len = sprintf(item, n == 0 ? "%d" : ",%d", i);
+    if (n + len + 4 > max) {   // keep room for ",..." after it
+      strcpy(&reply[n], n == 0 ? "..." : ",...");
+      return n + (n == 0 ? 3 : 4);
+    }
+    strcpy(&reply[n], item);
+    return n + len;
   }
 
   // true if the field starts with the 2-letter 'key'

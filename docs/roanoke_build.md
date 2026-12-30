@@ -44,14 +44,17 @@ nearly every packet this way until it reaches its maximum hops, but this build c
 firewall rules before relaying it. By default it:
 
 - Limits how often it relays each sender's adverts: nearby senders get more, and distant senders get fewer.
-- Limits repeated logins and requests from the same sender.
-- Drops packets that have traveled further than is useful for their type: more than 7 hops for logins, requests and
-  their responses, and more than 10 for direct messages, ACKs and paths. These distances are configurable.
+- Limits repeated logins, requests, responses, direct messages and paths from the same sender.
+- Drops packets that have traveled further than is useful for their type: more than 7 hops for logins, requests,
+  responses, direct messages, ACKs and paths. These distances are configurable.
 - Drops `#wardriving` messages from 3 or more hops away.
 - Drops `#emcom-local` messages that are sent without a region.
-- Limits the rate of distant channel messages, to prevent a denial of service to local channel messages.
+- Limits the rate of distant channel messages, to prevent a denial of service to local channel messages, and of channel
+  data from more than 4 hops away.
+- Caps the total of each packet type from more than 4 hops away (7 for channel messages), so a flood of packets can't
+  fill the airtime.
 
-Nearby adverts, logins and requests have generous limits that normal use shouldn't reach. Channel messages from 7 hops
+Nearby senders have generous limits that normal use shouldn't reach. Channel messages from 7 hops
 or less aren't rate limited, apart from `#wardriving`. See the [firewall
 guide](https://github.com/netprince17/MeshCore-RoanokeVA/blob/roanokeva-build1/docs/firewall_rules.md) for the rules and
 how they work.

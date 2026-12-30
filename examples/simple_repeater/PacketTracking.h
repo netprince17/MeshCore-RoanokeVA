@@ -4,9 +4,9 @@
 
 // Allowance clocks for firewall limits: 'SLOTS' clocks, each shared by every packet counted against it.
 // tl:pkttrk uses PacketTracking<PACKET_TRACKING_SLOTS> (slot ls, any packet the rule matches); ChannelTracking
-// uses one per channel hash. A packet within the allowance pushes its clock forward limit_recovery; it may not get
-// more than limit_burst x limit_recovery ahead of now. 32-bit uptime seconds, so no wrap handling and no window
-// limit. RAM only, every clock starts with a full allowance.
+// uses two per channel hash (text and data). A packet within the allowance pushes its clock forward limit_recovery;
+// it may not get more than limit_burst x limit_recovery ahead of now. 32-bit uptime seconds, so no wrap handling and
+// no window limit. RAM only, every clock starts with a full allowance.
 
 #define PACKET_TRACKING_SLOTS        16     // ls: 0..PACKET_TRACKING_SLOTS-1
 

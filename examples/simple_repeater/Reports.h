@@ -17,8 +17,9 @@
 //                   missed (backup mode: relays sent because no primary relayed them): each after 2 completed
 //                   stats slots in a row out of range, at most once per alerts cooldown, from 15 minutes after boot
 //                   (noise floor: 1 hour). Battery warn and low also fire only once until the battery is back above
-//                   their limit for 2 slots (crit repeats every cooldown while low), and when several levels are
-//                   reached at once only the worst is sent.
+//                   their limit for 2 slots. Crit repeats while low, but only at a new low (100 mV below the last
+//                   crit alert, which it shows the change from) or once a day. When several levels are reached at
+//                   once only the worst is sent.
 // Only requests sent in the region, and relayed at most reports.hops.max times, are answered; replies and alerts are
 // relayed at most that many times too. Settings: 'set' / 'get' reports.* and alerts.*, saved in REPORTS_FILE.
 // MyMesh only hooks it up: the channel, creating and sending the packets, and the values only it has.
@@ -44,7 +45,9 @@
 #define REPORTS_NOISEFLOOR_MIN_SLOTS 12        // noise floor alert: at least 1 hour of stats history first
 #define REPORTS_MAX_ALERTS           4         // alerts checkAlerts() can write at once (one battery alert at most)
 #define REPORTS_BATTERY_LEVELS       3         // battery alerts, least severe first: warn, low, crit
-#define REPORTS_BATTERY_CRIT         2         // the crit level: no re-arm, it repeats every cooldown while low
+#define REPORTS_BATTERY_CRIT         2         // the crit level: no re-arm, it repeats while low (below)
+#define REPORTS_BATTERY_CRIT_DROP_MV 100       // crit repeats when the battery is this much below its last crit alert,
+#define REPORTS_BATTERY_CRIT_REMIND_MILLIS (24ULL * 60 * 60 * 1000)   // or this long after it, if still low
 
 
 // the settings, saved in REPORTS_FILE
@@ -74,10 +77,13 @@ class Reports {
   uint64_t _next_battery_alert[REPORTS_BATTERY_LEVELS];   // uptime each may repeat from
   uint64_t _next_airtime_alert, _next_noisefloor_alert, _next_primary_missed_alert;
   bool _battery_fired[REPORTS_BATTERY_LEVELS];   // sent, and the battery hasn't been back above the limit since
+  uint16_t _crit_alert_mv;          // the reading the last crit alert was sent at, 0 = none since it re-armed
+  uint64_t _crit_alert_millis;      // and its uptime
 
 public:
   Reports(): _fs(nullptr), _next_reply_millis(0), _reply_at(0), _reply_pushed(0), _reply_pending(false),
-             _reply_dropped(false), _next_airtime_alert(0), _next_noisefloor_alert(0), _next_primary_missed_alert(0) {
+             _reply_dropped(false), _next_airtime_alert(0), _next_noisefloor_alert(0), _next_primary_missed_alert(0),
+             _crit_alert_mv(0), _crit_alert_millis(0) {
     for (int lv = 0; lv < REPORTS_BATTERY_LEVELS; lv++) {
       _next_battery_alert[lv] = 0;
       _battery_fired[lv] = false;
@@ -239,21 +245,42 @@ public:
 
     // battery, each level: the median reading below the limit in the newest 2 slots (0: no readings, eg. no battery
     // sensing) fires it, if it's armed and its cooldown is over; above the limit in both re-arms it. Crit is never
-    // disarmed, so it repeats every cooldown while low. Only the worst level that fires is sent, and the levels below
-    // it that are also low count as sent too.
+    // disarmed: while low it repeats after its cooldown, but only at a new low (REPORTS_BATTERY_CRIT_DROP_MV below
+    // its last alert) or REPORTS_BATTERY_CRIT_REMIND_MILLIS after it, and a repeat shows the change since then. Only
+    // the worst level that fires is sent, and the levels below it that are also low count as sent too.
     if (s0 != nullptr && s1 != nullptr) {
       bool low[REPORTS_BATTERY_LEVELS];
       int worst = -1;
       for (int lv = 0; lv < REPORTS_BATTERY_LEVELS; lv++) {
         uint16_t limit_mv = _s.alert_battery[lv] * 100;
         low[lv] = limit_mv > 0 && isBelow(s0->battery_mv, limit_mv) && isBelow(s1->battery_mv, limit_mv);
-        if (limit_mv > 0 && s0->battery_mv > limit_mv && s1->battery_mv > limit_mv) _battery_fired[lv] = false;
-        if (low[lv] && !_battery_fired[lv] && uptime_millis >= _next_battery_alert[lv]) worst = lv;
+        if (limit_mv > 0 && s0->battery_mv > limit_mv && s1->battery_mv > limit_mv) {
+          _battery_fired[lv] = false;
+          if (lv == REPORTS_BATTERY_CRIT) _crit_alert_mv = 0;
+        }
+        bool due = !_battery_fired[lv] && uptime_millis >= _next_battery_alert[lv];
+        if (lv == REPORTS_BATTERY_CRIT && _crit_alert_mv > 0) {   // a repeat: a new low, or the daily reminder
+          due = due && (s0->battery_mv + REPORTS_BATTERY_CRIT_DROP_MV <= _crit_alert_mv
+                        || uptime_millis >= _crit_alert_millis + REPORTS_BATTERY_CRIT_REMIND_MILLIS);
+        }
+        if (low[lv] && due) worst = lv;
       }
       if (worst >= 0) {
         static const char* const names[REPORTS_BATTERY_LEVELS] = { "warn", "low", "crit" };
-        sprintf(texts[n++], "ALERT battery %s %u.%02uV", names[worst], s0->battery_mv / 1000,
-                (s0->battery_mv % 1000) / 10);
+        int len = sprintf(texts[n], "ALERT battery %s %u.%02uV", names[worst], s0->battery_mv / 1000,
+                          (s0->battery_mv % 1000) / 10);
+        if (worst == REPORTS_BATTERY_CRIT) {
+          if (_crit_alert_mv > 0) {   // a repeat: the change since the last crit alert, eg. " (-0.11V in 3h)"
+            int diff = (int)s0->battery_mv - (int)_crit_alert_mv;
+            unsigned mag = (unsigned)(diff < 0 ? -diff : diff);
+            char age[8];
+            FirewallLog::formatAge((uint32_t)(_crit_alert_millis / 1000), uptime_millis, age);
+            sprintf(&texts[n][len], " (%c%u.%02uV in %s)", diff < 0 ? '-' : '+', mag / 1000, (mag % 1000) / 10, age);
+          }
+          _crit_alert_mv = s0->battery_mv;
+          _crit_alert_millis = uptime_millis;
+        }
+        n++;
         for (int lv = 0; lv <= worst; lv++) {
           if (!low[lv]) continue;
           _battery_fired[lv] = lv != REPORTS_BATTERY_CRIT;
@@ -350,6 +377,18 @@ public:
         char line[80];
         int n = sprintf(line, "%s: sent, re-arms above %u.%uV", what[lv], _s.alert_battery[lv] / 10,
                         _s.alert_battery[lv] % 10);
+        if (_next_battery_alert[lv] > uptime_millis) {
+          n += sprintf(&line[n], ", cooldown %lum left", (unsigned long)minutesLeft(_next_battery_alert[lv], uptime_millis));
+        }
+        strcpy(&line[n], "\n");
+        out.print(line);
+      } else if (lv == REPORTS_BATTERY_CRIT && _s.alert_battery[lv] > 0 && _crit_alert_mv > 0) {   // sent, still low
+        char line[96];
+        unsigned below = _crit_alert_mv > REPORTS_BATTERY_CRIT_DROP_MV ? _crit_alert_mv - REPORTS_BATTERY_CRIT_DROP_MV : 0;
+        uint32_t remind = minutesLeft(_crit_alert_millis + REPORTS_BATTERY_CRIT_REMIND_MILLIS, uptime_millis);
+        int n = sprintf(line, "%s: sent at %u.%02uV, repeats below %u.%02uV or in %lu%c", what[lv],
+                        _crit_alert_mv / 1000, (_crit_alert_mv % 1000) / 10, below / 1000, (below % 1000) / 10,
+                        (unsigned long)(remind >= 120 ? remind / 60 : remind), remind >= 120 ? 'h' : 'm');
         if (_next_battery_alert[lv] > uptime_millis) {
           n += sprintf(&line[n], ", cooldown %lum left", (unsigned long)minutesLeft(_next_battery_alert[lv], uptime_millis));
         }
@@ -550,7 +589,10 @@ private:
     } else if (batteryLevelOf(config, key_len) >= 0) {   // a new limit re-arms that level
       int lv = batteryLevelOf(config, key_len);
       const char* err = setNumberOrOff(value, 10, 50, _s.alert_battery[lv]);
-      if (err == nullptr) _battery_fired[lv] = false;
+      if (err == nullptr) {
+        _battery_fired[lv] = false;
+        if (lv == REPORTS_BATTERY_CRIT) _crit_alert_mv = 0;   // the next crit alert is a first one again
+      }
       return err;
     } else if (isKey(config, key_len, "alerts.noisefloor")) {
       return setNumberOrOff(value, 3, 40, _s.alert_noisefloor);
